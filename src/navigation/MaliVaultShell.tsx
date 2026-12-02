@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { View,Text,StyleSheet,TouchableOpacity,StatusBar,Modal } from 'react-native';
+import { View,Text,StyleSheet,TouchableOpacity,StatusBar,Modal,TextInput } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Link,router,usePathname } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
@@ -10,7 +10,8 @@ import { LegacyVaultMigrationModal } from '../components/LegacyVaultMigrationMod
 import { OfflineBanner } from '../components/OfflineBanner';
 import { AdminDashboardScreen } from '../screens/AdminDashboardScreen';
 import { verifyAdminRoleOnServer } from '../services/adminService';
-import { launchSocialOAuthWindow } from '../services/authService';
+import { changeAccountPassword, launchSocialOAuthWindow } from '../services/authService';
+import { sanitizeSyncMessage } from '../utils/syncMessage';
 import { sectionFromPath,pathForSection,type VaultSection as TabKey } from './routes';
 import { VaultActionsProvider } from './VaultActions';
 
@@ -22,6 +23,7 @@ export const MaliVaultShell: React.FC<{children:React.ReactNode}> = ({children})
     toggleTheme,
     currentUser,
     lastSyncMessage,
+    cloudSyncStatus,
     loginUser,
     logoutUser,
     legacyVaultPendingMigration,
@@ -30,6 +32,7 @@ export const MaliVaultShell: React.FC<{children:React.ReactNode}> = ({children})
     migrationError,
     performLegacyVaultMigration,
     cancelLegacyVaultMigration,
+    isEmergencyMaintenance,
   } = useMali();
   const insets = useSafeAreaInsets();
   const { isSmallPhone } = useResponsiveLayout();
@@ -40,6 +43,24 @@ export const MaliVaultShell: React.FC<{children:React.ReactNode}> = ({children})
   const [adminAuthorizedKey, setAdminAuthorizedKey] = useState<string | null>(null);
   const [profileMessage,setProfileMessage]=useState<string | null>(null);
   const [profileBusy,setProfileBusy]=useState(false);
+  const [showChangePassword,setShowChangePassword]=useState(false);
+  const [newProfilePassword,setNewProfilePassword]=useState('');
+  const [browserOffline, setBrowserOffline] = useState(
+    () => typeof navigator !== 'undefined' && navigator.onLine === false
+  );
+  const cleanSyncMessage = sanitizeSyncMessage(lastSyncMessage);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    const onOffline = () => setBrowserOffline(true);
+    const onOnline = () => setBrowserOffline(false);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+    };
+  }, []);
 
   const adminScope = currentUser ? [currentUser.id, state.supabaseConfig.url, state.supabaseConfig.anonKey].join('|') : null;
   const adminAuthorized = adminAuthorizedKey !== null && adminAuthorizedKey === adminScope;
@@ -244,14 +265,25 @@ export const MaliVaultShell: React.FC<{children:React.ReactNode}> = ({children})
       </View>
 
       <OfflineBanner
+        theme={theme}
         isOffline={Boolean(
-          lastSyncMessage &&
-            (lastSyncMessage.includes('تعذر الاتصال بالخادم') ||
-              lastSyncMessage.includes('لا يوجد اتصال'))
+          isEmergencyMaintenance ||
+          browserOffline ||
+          cloudSyncStatus?.phase === 'retrying' ||
+          (cleanSyncMessage &&
+            (cleanSyncMessage.includes('تعذر الاتصال بالخادم') ||
+              cleanSyncMessage.includes('لا يوجد اتصال')))
         )}
+        message={
+          isEmergencyMaintenance
+            ? 'النظام في وضع الصيانة المركزية المؤقتة. العمليات المالية متوقفة لحماية بياناتك.'
+            : browserOffline
+            ? 'أنت غير متصل بالإنترنت حالياً. استعد الاتصال للمتابعة مع الخادم.'
+            : undefined
+        }
       />
 
-      {lastSyncMessage && <Text accessibilityRole="alert" style={{ color: theme.text, backgroundColor: theme.surfaceSoft, padding: 10, textAlign: 'right' }}>{lastSyncMessage}</Text>}
+      {cleanSyncMessage && <Text accessibilityRole="alert" style={{ color: theme.text, backgroundColor: theme.surfaceSoft, padding: 10, textAlign: 'right' }}>{cleanSyncMessage}</Text>}
 
       {/* Contextual Sub-Bar ONLY when inside unified tabs (Wallet or Relations) */}
       {(activeTab === 'expenses' || activeTab === 'accounts') && (
@@ -578,13 +610,14 @@ export const MaliVaultShell: React.FC<{children:React.ReactNode}> = ({children})
                 alignItems: 'center',
                 justifyContent: 'center',
                 gap: 8,
+                minHeight: MIN_TOUCH_TARGET,
                 paddingVertical: 12,
                 paddingHorizontal: 14,
                 borderRadius: 12,
                 backgroundColor: theme.primarySoft,
                 borderWidth: 1,
                 borderColor: theme.primary,
-                marginBottom: 12,
+                marginBottom: 8,
               }}
               onPress={async () => {
                 setProfileBusy(true);setProfileMessage(null);
@@ -601,6 +634,7 @@ export const MaliVaultShell: React.FC<{children:React.ReactNode}> = ({children})
               }}
               disabled={profileBusy}
               accessibilityRole="button"
+              accessibilityLabel="تسجيل الدخول أو ربط Google"
               accessibilityState={{disabled:profileBusy,busy:profileBusy}}
             >
               <Ionicons name="logo-google" size={18} color="#EA4335" />
@@ -612,10 +646,126 @@ export const MaliVaultShell: React.FC<{children:React.ReactNode}> = ({children})
                 }}
               >
                 {profileBusy ? 'جارٍ فتح تسجيل الدخول…' : currentUser.provider === 'google'
-                  ? 'تسجيل الدخول عبر Google'
-                  : 'ربط حساب Google'}
+                  ? 'إعادة التحقق عبر Google'
+                  : 'ربط أو الدخول عبر Google'}
               </Text>
             </TouchableOpacity>
+
+            <TouchableOpacity
+              style={{
+                flexDirection: 'row-reverse',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 8,
+                minHeight: MIN_TOUCH_TARGET,
+                paddingVertical: 12,
+                paddingHorizontal: 14,
+                borderRadius: 12,
+                backgroundColor: theme.blueSoft,
+                borderWidth: 1,
+                borderColor: theme.blue,
+                marginBottom: 8,
+              }}
+              onPress={async () => {
+                setProfileBusy(true);setProfileMessage(null);
+                try { const res = await launchSocialOAuthWindow(
+                  'facebook',
+                  state.supabaseConfig
+                );
+                if (!('fallbackModal' in res) && res.success && res.user) {
+                  loginUser(res.user);
+                  setProfileModalVisible(false);
+                } else if ('message' in res) setProfileMessage(res.message);
+                } catch { setProfileMessage('تعذر بدء تسجيل الدخول. أعد المحاولة.'); }
+                finally { setProfileBusy(false); }
+              }}
+              disabled={profileBusy}
+              accessibilityRole="button"
+              accessibilityLabel="تسجيل الدخول أو ربط Facebook"
+              accessibilityState={{disabled:profileBusy,busy:profileBusy}}
+            >
+              <Ionicons name="logo-facebook" size={18} color="#1877F2" />
+              <Text style={{ color: theme.blue, fontWeight: 'bold', fontSize: 13 }}>
+                {profileBusy ? 'جارٍ فتح تسجيل الدخول…' : currentUser.provider === 'facebook'
+                  ? 'إعادة التحقق عبر Facebook'
+                  : 'ربط أو الدخول عبر Facebook'}
+              </Text>
+            </TouchableOpacity>
+
+            {!currentUser.isLocalOnly && (
+              <View style={{ marginBottom: 10 }}>
+                <TouchableOpacity
+                  style={{
+                    flexDirection: 'row-reverse',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 8,
+                    minHeight: MIN_TOUCH_TARGET,
+                    paddingVertical: 10,
+                    paddingHorizontal: 14,
+                    borderRadius: 12,
+                    backgroundColor: theme.cardAlt,
+                    borderWidth: 1,
+                    borderColor: theme.border,
+                  }}
+                  onPress={() => { setShowChangePassword((v) => !v); setProfileMessage(null); }}
+                  disabled={profileBusy}
+                  accessibilityRole="button"
+                  accessibilityLabel="تغيير كلمة مرور الحساب"
+                >
+                  <Ionicons name="key-outline" size={16} color={theme.text} />
+                  <Text style={{ color: theme.text, fontWeight: '600', fontSize: 13 }}>
+                    {showChangePassword ? 'إخفاء تغيير كلمة المرور' : 'تغيير كلمة المرور'}
+                  </Text>
+                </TouchableOpacity>
+                {showChangePassword && (
+                  <View style={{ marginTop: 8, gap: 8 }}>
+                    <TextInput
+                      accessibilityLabel="كلمة المرور الجديدة"
+                      secureTextEntry
+                      value={newProfilePassword}
+                      onChangeText={setNewProfilePassword}
+                      placeholder="كلمة مرور جديدة (8 خانات على الأقل)"
+                      placeholderTextColor={theme.textMuted}
+                      style={{
+                        minHeight: MIN_TOUCH_TARGET,
+                        borderWidth: 1,
+                        borderColor: theme.border,
+                        borderRadius: 10,
+                        backgroundColor: theme.inputBg,
+                        color: theme.text,
+                        paddingHorizontal: 12,
+                        textAlign: 'right',
+                      }}
+                    />
+                    <TouchableOpacity
+                      style={{
+                        minHeight: MIN_TOUCH_TARGET,
+                        borderRadius: 10,
+                        backgroundColor: theme.primary,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                      disabled={profileBusy}
+                      accessibilityRole="button"
+                      accessibilityLabel="حفظ كلمة المرور الجديدة"
+                      onPress={async () => {
+                        setProfileBusy(true); setProfileMessage(null);
+                        try {
+                          const res = await changeAccountPassword(newProfilePassword, state.supabaseConfig);
+                          setProfileMessage(res.message);
+                          if (res.success) { setNewProfilePassword(''); setShowChangePassword(false); }
+                        } finally { setProfileBusy(false); }
+                      }}
+                    >
+                      <Text style={{ color: '#FFFFFF', fontWeight: 'bold', fontSize: 13 }}>
+                        اعتماد كلمة المرور الجديدة
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                )}
+              </View>
+            )}
 
             {profileMessage && <Text accessibilityRole="alert" style={{color:theme.text,textAlign:'right',marginBottom:12}}>{profileMessage}</Text>}
 

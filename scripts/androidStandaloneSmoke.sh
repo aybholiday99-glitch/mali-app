@@ -123,6 +123,8 @@ grep -q '^package:' android-standalone-evidence/installed-package.txt ||
   fail "PackageManager has no installed Mali package after installation"
 adb_call shell rm /data/local/tmp/mali-release.apk || true
 echo "Step 3: launch Mali Android release with no Metro"
+# Give Android's post-install broadcast storm (PermissionController, MediaProvider, Launcher, SystemUI) time to settle before cold launching Mali.
+sleep 15
 adb_call shell am force-stop com.aybholiday.mali || true
 adb_call shell am start -n com.aybholiday.mali/.MainActivity ||
   fail "Mali MainActivity could not start"

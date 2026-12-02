@@ -1,6 +1,6 @@
 import { PagedRows } from '../components/PagedRows';
 import { useFinancialSubmission, FinancialSaveNotice } from '../hooks/useFinancialSubmission';
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -69,20 +69,22 @@ export const ContactsScreen: React.FC = () => {
     setNameInput(''); setPhoneInput(''); setBankInput(''); setNotesInput(''); setSearchQuery('');
   });
 
+  const { deals, debts } = state;
+
   // Helper to get all activity for a given contact
-  const getPersonActivity = (person: ContactPerson) => {
+  const getPersonActivity = useCallback((person: ContactPerson) => {
     // 1. Deals bought from this person
-    const boughtDeals = state.deals.filter(
+    const boughtDeals = deals.filter(
       (d) => matchesContact(person, d.contactId, d.counterparty)
     );
 
     // 2. Sales sold to this person (across all deals)
     const soldEntries: {
-      deal: typeof state.deals[0];
-      sale: typeof state.deals[0]['sales'][0];
+      deal: (typeof deals)[number];
+      sale: (typeof deals)[number]['sales'][number];
     }[] = [];
 
-    state.deals.forEach((deal) => {
+    deals.forEach((deal) => {
       deal.sales.forEach((sale) => {
         if (matchesContact(person, sale.contactId, sale.buyerName)) {
           soldEntries.push({ deal, sale });
@@ -91,7 +93,7 @@ export const ContactsScreen: React.FC = () => {
     });
 
     // 3. Debts with this person
-    const personDebts = state.debts.filter(
+    const personDebts = debts.filter(
       (db) => matchesContact(person, db.contactId, db.personName)
     );
 
@@ -168,9 +170,26 @@ export const ContactsScreen: React.FC = () => {
       activeDebtPayableUsd,
       totalOperationsCount,
     };
-  };
+  }, [deals, debts]);
 
-  const filteredContacts = state.contacts.filter((c) => {
+  const [exportStatusMessage, setExportStatusMessage] = useState<string | null>(null);
+  const exportTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (exportTimerRef.current) clearTimeout(exportTimerRef.current);
+    };
+  }, []);
+
+  const personActivityMap = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof getPersonActivity>>();
+    for (const person of state.contacts) {
+      map.set(person.id, getPersonActivity(person));
+    }
+    return map;
+  }, [state.contacts, getPersonActivity]);
+
+  const filteredContacts = useMemo(() => state.contacts.filter((c) => {
     if (roleFilter !== 'all' && c.role !== roleFilter) return false;
     if (searchQuery.trim()) {
       const q = searchQuery.trim().toLowerCase();
@@ -181,7 +200,7 @@ export const ContactsScreen: React.FC = () => {
       );
     }
     return true;
-  });
+  }), [state.contacts, roleFilter, searchQuery]);
 
   const handleOpenAddModal = () => {
     setEditingContact(null);
@@ -242,11 +261,14 @@ export const ContactsScreen: React.FC = () => {
 
   // Global summary across all contacts
   const totalContactsCount = state.contacts.length;
-  const totalUsdBoughtAll = state.deals.reduce(
-    (s, d) => s + d.totalUsdBought,
-    0
+  const totalUsdBoughtAll = useMemo(
+    () => state.deals.reduce((s, d) => s + d.totalUsdBought, 0),
+    [state.deals]
   );
-  const totalUsdSoldAll = state.deals.reduce((s, d) => s + d.soldUsd, 0);
+  const totalUsdSoldAll = useMemo(
+    () => state.deals.reduce((s, d) => s + d.soldUsd, 0),
+    [state.deals]
+  );
 
   return (
     <ScrollView
@@ -254,6 +276,23 @@ export const ContactsScreen: React.FC = () => {
       contentContainerStyle={styles.content}
     >
       <FinancialSaveNotice error={submissionError} />
+      {exportStatusMessage ? (
+        <View
+          style={{
+            marginBottom: 12,
+            paddingVertical: 10,
+            paddingHorizontal: 14,
+            borderRadius: 12,
+            borderWidth: 1,
+            borderColor: theme.primary,
+            backgroundColor: theme.primarySoft,
+          }}
+        >
+          <Text style={{ color: theme.primary, fontSize: 13, fontWeight: '600', textAlign: 'right' }}>
+            {exportStatusMessage}
+          </Text>
+        </View>
+      ) : null}
       {/* Compact Top Summary Strip */}
       <View
         style={[
@@ -352,8 +391,40 @@ export const ContactsScreen: React.FC = () => {
       </View>
 
       {/* Contacts Cards List */}
-      {<PagedRows items={filteredContacts} label="المتعاملون" disabled={saving} resetKey={JSON.stringify([roleFilter, searchQuery])}>{(person) => {
-        const stats = getPersonActivity(person);
+      {filteredContacts.length === 0 ? (
+        <View
+          style={[
+            styles.personCard,
+            { backgroundColor: theme.card, borderColor: theme.border, alignItems: 'center', paddingVertical: 24, gap: 10 },
+          ]}
+        >
+          <Ionicons name="people-outline" size={30} color={theme.textMuted} />
+          <Text style={[styles.summaryLabel, { color: theme.textMuted, fontSize: 13 }]}>
+            {state.contacts.length === 0
+              ? 'لا يوجد متعاملون مسجلون بعد'
+              : 'لا يوجد متعاملون مطابقون للبحث أو التصفية الحالية'}
+          </Text>
+          <TouchableOpacity
+            accessibilityRole="button"
+            accessibilityLabel={state.contacts.length === 0 ? 'إضافة أول متعامل' : 'إعادة ضبط البحث والتصفية'}
+            style={[styles.saveBtn, { backgroundColor: theme.primary }, styles.touchTarget]}
+            onPress={() => {
+              if (state.contacts.length === 0) {
+                handleOpenAddModal();
+              } else {
+                setSearchQuery('');
+                setRoleFilter('all');
+              }
+            }}
+          >
+            <Text style={styles.saveBtnText}>
+              {state.contacts.length === 0 ? '+ إضافة أول متعامل' : 'إعادة ضبط البحث'}
+            </Text>
+          </TouchableOpacity>
+        </View>
+      ) : (
+      <PagedRows items={filteredContacts} label="المتعاملون" disabled={saving} resetKey={JSON.stringify([roleFilter, searchQuery])}>{(person) => {
+        const stats = personActivityMap.get(person.id) || getPersonActivity(person);
 
         return (
           <View
@@ -624,9 +695,14 @@ export const ContactsScreen: React.FC = () => {
                   },
                   styles.touchTarget,
                 ]}
-                onPress={() => {
+                onPress={async () => {
                   const csv = generateContactStatementCsv(state, person);
-                  exportFileOrShare(`كشف_معاملات_${person.name}.csv`, csv);
+                  const ok = await exportFileOrShare(`كشف_معاملات_${person.name}.csv`, csv);
+                  if (exportTimerRef.current) clearTimeout(exportTimerRef.current);
+                  setExportStatusMessage(
+                    ok ? `تم تجهيز ومشاركة كشف معاملات ${person.name} بنجاح.` : 'تعذر تصدير كشف المعاملات أو أُلغيت العملية.'
+                  );
+                  exportTimerRef.current = setTimeout(() => setExportStatusMessage(null), 4000);
                 }}
               >
                 <Ionicons
@@ -643,7 +719,8 @@ export const ContactsScreen: React.FC = () => {
             </View>
           </View>
         );
-      }}</PagedRows>}
+      }}</PagedRows>
+      )}
 
       {/* Modal 1: Unified Financial Profile for Selected Person */}
       <UnifiedContactProfileModal
@@ -660,7 +737,7 @@ export const ContactsScreen: React.FC = () => {
         onRequestClose={() => setModalVisible(false)}
       >
         <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={[styles.modalBackdrop, { backgroundColor: theme.overlay }]}
         >
           <ScrollView

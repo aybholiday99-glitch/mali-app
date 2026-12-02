@@ -64,7 +64,7 @@ function verifyDecoderCompatibility(root, packages, lock) {
   assert.deepEqual(consumers.map(p=>p.metadata.name),['query-string'],'decoder consumer inventory changed');
   const copies=packages.filter(p=>p.metadata.name==='decode-uri-component');
   assert.ok(copies.length>0,'decoder compatibility package missing');
-  for(const pkg of copies){assert.equal(pkg.metadata.version,'0.5.0');assertInstalledIntegrity(pkg.location,proof,root);}
+  for(const pkg of copies){assert.equal(pkg.metadata.version,'0.5.1');assertInstalledIntegrity(pkg.location,proof,root);}
   for(const consumer of consumers){
     assert.equal(consumer.metadata.version,proof.consumer.version);
     assert.equal(sha256(path.join(consumer.location,'index.js')),proof.consumer.indexSha256,'query parser changed without compatibility review');
@@ -87,9 +87,9 @@ export function verifyDependencyOverrides(root = defaultRoot) {
     integrity: 'sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg=='
   };
   const officialForge = {
-    version: '1.4.1',
-    resolved: 'https://registry.npmjs.org/node-forge/-/node-forge-1.4.1.tgz',
-    integrity: 'sha512-w5/MfWaeMrpR/5ba6fZyAUTLSuE6aYz7H/3cYrqwZEmf5eQS3IaaLgJt4MBv7HglGFWmV22K8h4U18RJQmw/ow=='
+    version: '1.4.4',
+    resolved: 'https://registry.npmjs.org/node-forge/-/node-forge-1.4.4.tgz',
+    integrity: 'sha512-T6VRRpF3+czIGcXW/LOeoD7Ej28d8CF1UMEAbJyJRUtYMvyXAgxUPW2kbUibumvV9LiUQAznJOFyeYclzSJMMg=='
   };
   assertInstalledIntegrity(path.join(root, provenance.matcher.sourceDirectory), provenance.matcher, root);
   const matcherArchiveHash = 'sha512-' + createHash('sha512').update(readFileSync(path.join(root, provenance.matcher.archive.path))).digest('base64');

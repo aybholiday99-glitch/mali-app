@@ -2,6 +2,7 @@ import { PagedRows } from '../components/PagedRows';
 import { useFinancialSubmission, FinancialSaveNotice } from '../hooks/useFinancialSubmission';
 import { nextSubmissionKey } from '../services/submissionKey';
 import { financialPreview, parseFinancialInput } from '../utils/financialInput';
+import { financialDate } from '../services/financialDate';
 import {
   proportionalMoney,
   addMoney,
@@ -9,9 +10,9 @@ import {
   subtractRates,
   reconcileDashboardSummary,
   roundMoney,
-  isDebtTransaction,
+  calculateOperatingExpensesLyd,
 } from '../services/financialEngine';
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   View,
   Text,
@@ -29,6 +30,12 @@ import { QUICK_EXPENSE_PURPOSES } from '../data/initialData';
 import { CalmDropdown } from '../components/CalmDropdown';
 import { formatMoney } from '../utils/exportHelper';
 import { useResponsiveLayout } from '../theme/responsive';
+
+function addIsoDays(isoDate: string, days: number): string {
+  const parts = isoDate.split('-').map(Number);
+  const d = new Date(Date.UTC(parts[0] || 2026, (parts[1] || 1) - 1, (parts[2] || 1) + days));
+  return d.toISOString().split('T')[0];
+}
 
 interface DashboardProps {
   onNavigate: (tab: string) => void;
@@ -75,16 +82,21 @@ export const DashboardScreen: React.FC<DashboardProps> = ({
 
   const { submit, saving, error: submissionError, reject, fieldRef } = useFinancialSubmission(() => {
     setSubmissionKey(nextSubmissionKey()); setRateModalOpen(false); setQuickExpModalOpen(false);
-    setQExpAmount(''); setQExpCustomDetail(''); setQExpAccountId('');
+    setQExpAmount(''); setQExpCustomDetail('');
+    setQExpAccountId((prev) => prev || state.accounts[0]?.id || '');
     setCashRateInput(String(state.marketRates.cashUsdToLyd)); setChequeRateInput(String(state.marketRates.chequeUsdToLyd));
     setDiscountInput(String(state.marketRates.defaultChequeDiscountPercent)); setCalcModalOpen(false); setCalcUsdInput(''); setCalcChequeLydInput('');
   });
+
+  const effectiveQExpAccountId = state.accounts.some((a) => a.id === qExpAccountId)
+    ? qExpAccountId
+    : state.accounts[0]?.id || '';
 
   const cashRate = state.marketRates.cashUsdToLyd || 6.22;
   const chequeRate = state.marketRates.chequeUsdToLyd || 6.38;
   const discPct = state.marketRates.defaultChequeDiscountPercent;
 
-  const summary = reconcileDashboardSummary(state);
+  const summary = useMemo(() => reconcileDashboardSummary(state), [state]);
 
   // Balances
   const cashLydTotal = summary.totalCashLyd;
@@ -108,25 +120,44 @@ export const DashboardScreen: React.FC<DashboardProps> = ({
   const totalRealizedProfitLyd = summary.totalRealizedProfitLyd;
   const openDealsRemainingUsd = summary.totalOpenDealsUsd;
 
-  const totalExpensesLyd = state.transactions
-    .filter(
-      (t) =>
-        (t.type === 'expense' && !isDebtTransaction(t) && t.currency === 'LYD') ||
-        (t.type === 'cheque_liquidation' && t.currency === 'LYD')
-    )
-    .reduce(
-      (s, t) =>
-        roundMoney(
-          s + (t.type === 'cheque_liquidation' ? t.feeAmount || 0 : t.amount)
-        ),
-      0
-    );
-
-  const activeProcedures = state.procedures.filter(
-    (p) => p.status !== 'completed' && p.status !== 'cancelled'
+  const totalExpensesLyd = useMemo(
+    () => calculateOperatingExpensesLyd(state.transactions),
+    [state.transactions]
   );
 
-  const accountMap = new Map(state.accounts.map((a) => [a.id, a.name]));
+  const activeProcedures = useMemo(
+    () => state.procedures.filter((p) => p.status !== 'completed' && p.status !== 'cancelled'),
+    [state.procedures]
+  );
+
+  const accountMap = useMemo(
+    () => new Map(state.accounts.map((a) => [a.id, a.name])),
+    [state.accounts]
+  );
+
+  const dueAlerts = useMemo(() => {
+    const todayIso = financialDate();
+    const soonIso = addIsoDays(todayIso, 3);
+    const urgentDebts = state.debts
+      .filter((d) => d.status === 'active' && d.dueDate && d.dueDate <= soonIso)
+      .map((d) => ({
+        id: `debt-${d.id}`,
+        title: d.personName,
+        sub: d.direction === 'receivable' ? 'دين مستحق لك' : 'التزام عليك',
+        dueDate: d.dueDate!,
+        overdue: d.dueDate! < todayIso,
+      }));
+    const urgentProcs = activeProcedures
+      .filter((p) => p.dueDate && p.dueDate <= soonIso)
+      .map((p) => ({
+        id: `proc-${p.id}`,
+        title: p.title,
+        sub: 'إجراء مالي مجدول',
+        dueDate: p.dueDate!,
+        overdue: p.dueDate! < todayIso,
+      }));
+    return [...urgentDebts, ...urgentProcs].sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+  }, [state.debts, activeProcedures]);
 
   // Calculator values
   const parsedCalcUsd = financialPreview(parseFinancialInput(calcUsdInput));
@@ -484,6 +515,52 @@ export const DashboardScreen: React.FC<DashboardProps> = ({
         )}
       </PagedRows>
 
+      {/* Due-Date & Overdue Alerts Strip */}
+      {dueAlerts.length > 0 && (
+        <View style={[styles.txListCard, { backgroundColor: theme.dangerSoft, borderColor: theme.danger, marginBottom: 14 }]}>
+          <View style={styles.sectionHeader}>
+            <Text style={[styles.sectionTitle, { color: theme.danger }]}>
+              تنبيهات الاستحقاق ({dueAlerts.length})
+            </Text>
+            <TouchableOpacity
+              style={styles.touchTarget}
+              accessibilityRole="button"
+              accessibilityLabel="مراجعة الديون والإجراءات المستحقة"
+              accessibilityState={{ disabled: saving }}
+              disabled={saving}
+              onPress={() => onNavigate('debts')}
+            >
+              <Text style={[styles.sectionLink, { color: theme.danger }]}>مراجعة ←</Text>
+            </TouchableOpacity>
+          </View>
+          {dueAlerts.slice(0, 3).map((item) => (
+            <TouchableOpacity
+              key={item.id}
+              style={[styles.txRow, styles.touchTarget, { borderBottomColor: theme.border }]}
+              accessibilityRole="button"
+              accessibilityLabel={`${item.title} - ${item.overdue ? 'متأخر' : 'قريب الاستحقاق'} ${item.dueDate}`}
+              onPress={() => onNavigate('debts')}
+            >
+              <View style={styles.txRight}>
+                <Ionicons
+                  name={item.overdue ? 'alert-circle' : 'time-outline'}
+                  size={18}
+                  color={item.overdue ? theme.danger : theme.amber}
+                />
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.txTitle, { color: theme.text }]} numberOfLines={1}>
+                    {item.title}
+                  </Text>
+                  <Text style={[styles.txMeta, { color: theme.textMuted }]}>
+                    {item.sub} • {item.overdue ? 'متأخر منذ' : 'يستحق في'} {item.dueDate}
+                  </Text>
+                </View>
+              </View>
+            </TouchableOpacity>
+          ))}
+        </View>
+      )}
+
       {/* Recent Transactions (4 items for low visual clutter) */}
       <View style={styles.sectionHeader}>
         <Text style={[styles.sectionTitle, { color: theme.text }]}>
@@ -502,7 +579,22 @@ export const DashboardScreen: React.FC<DashboardProps> = ({
           { backgroundColor: theme.surface, borderColor: theme.border },
         ]}
       >
-        {state.transactions.slice(0, 4).map((tx, idx) => {
+        {state.transactions.length === 0 ? (
+          <View style={{ alignItems: 'center', paddingVertical: 18, gap: 10 }}>
+            <Ionicons name="receipt-outline" size={28} color={theme.textMuted} />
+            <Text style={[styles.txMeta, { color: theme.textMuted, textAlign: 'center', fontSize: 13 }]}>
+              لا توجد حركات مالية مسجلة بعد
+            </Text>
+            <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityLabel="تسجيل أول حركة مالية"
+              style={[styles.saveBtn, { backgroundColor: theme.primary }, styles.touchTarget]}
+              onPress={() => onNavigate('expenses')}
+            >
+              <Text style={styles.saveBtnText}>تسجيل أول حركة مالية</Text>
+            </TouchableOpacity>
+          </View>
+        ) : state.transactions.slice(0, 4).map((tx, idx) => {
           const isPositive =
             tx.type === 'income' ||
             tx.type === 'deal_sell' ||
@@ -590,7 +682,7 @@ export const DashboardScreen: React.FC<DashboardProps> = ({
       {/* Modal 1: Edit Market Rates */}
       <Modal visible={rateModalOpen} transparent animationType="fade" onRequestClose={() => setRateModalOpen(false)}>
         <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={styles.modalBackdrop}
         >
           <View
@@ -692,7 +784,7 @@ export const DashboardScreen: React.FC<DashboardProps> = ({
       {/* Modal 2: Quick Currency & Cheque Liquidation Calculator */}
       <Modal visible={calcModalOpen} transparent animationType="fade" onRequestClose={() => setCalcModalOpen(false)}>
         <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={styles.modalBackdrop}
         >
           <View
@@ -823,7 +915,7 @@ export const DashboardScreen: React.FC<DashboardProps> = ({
         onRequestClose={() => setQuickExpModalOpen(false)}
       >
         <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={styles.modalBackdrop}
         >
           <View
@@ -916,7 +1008,7 @@ export const DashboardScreen: React.FC<DashboardProps> = ({
 
             <CalmDropdown disabled={saving}
               label="3. سُحبت من أي حساب؟"
-              value={qExpAccountId}
+              value={effectiveQExpAccountId}
               options={state.accounts.map((acc) => ({
                 value: acc.id,
                 label: acc.name,
@@ -971,7 +1063,7 @@ export const DashboardScreen: React.FC<DashboardProps> = ({
                 onPress={async () => {
                   const amt = parseFinancialInput(qExpAmount);
                   const acc = state.accounts.find(
-                    (a) => a.id === qExpAccountId
+                    (a) => a.id === effectiveQExpAccountId
                   );
                   if (amt === null || amt <= 0) return reject('أدخل مبلغ مصروف صحيحاً أكبر من صفر.', 'qExpAmount');
                   if (!acc) return reject('اختر حساباً موجوداً لخصم المصروف.');

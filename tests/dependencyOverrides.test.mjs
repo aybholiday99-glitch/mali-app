@@ -25,7 +25,7 @@ test('every installed override and actual consumer passes the mandatory source i
   assert.equal(report.forgeConsumers,2);
   assert.equal(report.matcherConsumers,1);
   assert.equal(report.forgeCopies,1);
-  assert.equal(report.forgeVersion,'1.4.1');
+  assert.equal(report.forgeVersion,'1.4.4');
   assert.equal(report.zodVersion,'4.6.7');
   assert.equal(cliRequire.resolve('node-forge'),certRequire.resolve('node-forge'));
 });
@@ -41,8 +41,8 @@ test('integrity gate rejects modified decoder, wrong forge version, duplicate co
       mkdirSync(directory,{recursive:true});
       writeFileSync(path.join(directory,'package.json'),JSON.stringify({name,version:'1.0.0',dependencies}));
     };
-    pkg('@expo/cli',{'node-forge':'1.4.1'});
-    pkg('@expo/code-signing-certificates',{'node-forge':'1.4.1'});
+    pkg('@expo/cli',{'node-forge':'1.4.4'});
+    pkg('@expo/code-signing-certificates',{'node-forge':'1.4.4'});
     pkg('metro-file-map',{micromatch:'4.0.8'});
     const provenance = JSON.parse(readFileSync(path.join(root,'vendor/securityProvenance.json'),'utf8'));
     for (const [name,source] of [['@expo/cli',cliRoot],['@expo/code-signing-certificates',path.dirname(require.resolve('@expo/code-signing-certificates/package.json'))],
@@ -86,7 +86,7 @@ test('integrity gate rejects modified decoder, wrong forge version, duplicate co
     cpSync(path.join(temporary,'node_modules/node-forge'),extra,{recursive:true});
     assert.throws(()=>verifyDependencyOverrides(temporary),/multiple node-forge copies/);
     rmSync(path.join(temporary,'node_modules/extra-package/node_modules'),{recursive:true,force:true});
-    pkg('unreviewed-consumer',{'node-forge':'1.4.1'});
+    pkg('unreviewed-consumer',{'node-forge':'1.4.4'});
     assert.throws(()=>verifyDependencyOverrides(temporary),/consumer inventory changed/);
   } finally {
     assert.ok(path.resolve(temporary).startsWith(path.resolve(os.tmpdir())+path.sep));

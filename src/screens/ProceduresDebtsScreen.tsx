@@ -2,7 +2,7 @@ import { PagedRows } from '../components/PagedRows';
 import { useFinancialSubmission, FinancialSaveNotice } from '../hooks/useFinancialSubmission';
 import { nextSubmissionKey } from '../services/submissionKey';
 import { parseFinancialInput } from '../utils/financialInput';
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   View,
   Text,
@@ -59,6 +59,16 @@ export const ProceduresDebtsScreen: React.FC = () => {
 
 
   const [activeTab, setActiveTab] = useState<'debts' | 'procedures'>('debts');
+  const [debtSearch, setDebtSearch] = useState('');
+  const [debtFilter, setDebtFilter] = useState<'all' | 'active' | 'settled' | 'overdue'>('all');
+  const [procSearch, setProcSearch] = useState('');
+  const [procFilter, setProcFilter] = useState<'all' | 'active' | 'completed'>('all');
+  const [deleteTarget, setDeleteTarget] = useState<
+    | { kind: 'debt'; id: string; label: string }
+    | { kind: 'installment'; debtId: string; installmentId: string; label: string }
+    | { kind: 'procedure'; id: string; label: string }
+    | null
+  >(null);
 
   // New Debt Modal State
   const [newDebtModal, setNewDebtModal] = useState(false);
@@ -130,41 +140,56 @@ export const ProceduresDebtsScreen: React.FC = () => {
   });
 
   // Totals for Debts
-  const receivableLyd = state.debts
-    .filter(
-      (d) =>
-        d.status === 'active' &&
-        d.direction === 'receivable' &&
-        d.currency === 'LYD'
-    )
-    .reduce((s, d) => s + d.remainingAmount, 0);
+  const { receivableLyd, receivableUsd, payableLyd, payableUsd } = useMemo(() => {
+    let rLyd = 0;
+    let rUsd = 0;
+    let pLyd = 0;
+    let pUsd = 0;
+    for (const d of state.debts) {
+      if (d.status !== 'active') continue;
+      if (d.direction === 'receivable') {
+        if (d.currency === 'LYD') rLyd += d.remainingAmount;
+        else rUsd += d.remainingAmount;
+      } else {
+        if (d.currency === 'LYD') pLyd += d.remainingAmount;
+        else pUsd += d.remainingAmount;
+      }
+    }
+    return { receivableLyd: rLyd, receivableUsd: rUsd, payableLyd: pLyd, payableUsd: pUsd };
+  }, [state.debts]);
 
-  const receivableUsd = state.debts
-    .filter(
-      (d) =>
-        d.status === 'active' &&
-        d.direction === 'receivable' &&
-        d.currency === 'USD'
-    )
-    .reduce((s, d) => s + d.remainingAmount, 0);
+  const todayIso = new Date().toISOString().split('T')[0];
 
-  const payableLyd = state.debts
-    .filter(
-      (d) =>
-        d.status === 'active' &&
-        d.direction === 'payable' &&
-        d.currency === 'LYD'
-    )
-    .reduce((s, d) => s + d.remainingAmount, 0);
+  const filteredDebts = useMemo(() => {
+    const q = debtSearch.trim().toLowerCase();
+    return state.debts.filter((d) => {
+      if (debtFilter === 'active' && d.status !== 'active') return false;
+      if (debtFilter === 'settled' && d.status === 'active') return false;
+      if (debtFilter === 'overdue' && (d.status !== 'active' || !d.dueDate || d.dueDate >= todayIso)) return false;
+      if (!q) return true;
+      return (
+        d.personName.toLowerCase().includes(q) ||
+        (d.phone || '').toLowerCase().includes(q) ||
+        (d.notes || '').toLowerCase().includes(q)
+      );
+    });
+  }, [state.debts, debtSearch, debtFilter, todayIso]);
 
-  const payableUsd = state.debts
-    .filter(
-      (d) =>
-        d.status === 'active' &&
-        d.direction === 'payable' &&
-        d.currency === 'USD'
-    )
-    .reduce((s, d) => s + d.remainingAmount, 0);
+  const filteredProcedures = useMemo(() => {
+    const q = procSearch.trim().toLowerCase();
+    return state.procedures.filter((p) => {
+      const done = p.status === 'completed' || p.status === 'cancelled';
+      if (procFilter === 'active' && done) return false;
+      if (procFilter === 'completed' && !done) return false;
+      if (!q) return true;
+      return (
+        p.title.toLowerCase().includes(q) ||
+        p.procedureType.toLowerCase().includes(q) ||
+        (p.bankOrEntity || '').toLowerCase().includes(q) ||
+        (p.referenceNumber || '').toLowerCase().includes(q)
+      );
+    });
+  }, [state.procedures, procSearch, procFilter]);
 
   const handleSaveDebt = async () => {
     let resolvedContactId: string | undefined = undefined;
@@ -509,8 +534,75 @@ export const ProceduresDebtsScreen: React.FC = () => {
             </Text>
           </TouchableOpacity>
 
+          {/* Debts Search & Filter */}
+          <TextInput
+            accessibilityLabel="البحث في الديون والأمانات"
+            accessibilityHint="ابحث باسم الشخص أو رقم الهاتف أو الملاحظة"
+            editable={!saving}
+            style={[
+              styles.input,
+              {
+                backgroundColor: theme.card,
+                borderColor: theme.border,
+                color: theme.text,
+                marginBottom: 10,
+              },
+              styles.touchTarget,
+            ]}
+            value={debtSearch}
+            onChangeText={setDebtSearch}
+            placeholder="بحث باسم الشخص أو رقم الهاتف..."
+            placeholderTextColor={theme.textMuted}
+          />
+          <CalmDropdown
+            disabled={saving}
+            label="تصفية الديون"
+            compact
+            value={debtFilter}
+            options={[
+              { value: 'all', label: `كل الديون (${state.debts.length})`, icon: 'list-outline' },
+              { value: 'active', label: 'الديون النشطة فقط', icon: 'time-outline' },
+              { value: 'overdue', label: 'الديون المتأخرة عن الموعد', icon: 'alert-circle-outline' },
+              { value: 'settled', label: 'المسددة والمغلقة', icon: 'checkmark-done-outline' },
+            ]}
+            onSelect={(val) => setDebtFilter(val as any)}
+          />
+
           {/* Debts List */}
-          {<PagedRows items={state.debts} label="الديون" disabled={saving}>{(debt) => {
+          {filteredDebts.length === 0 ? (
+            <View
+              style={{
+                backgroundColor: theme.card,
+                borderColor: theme.border,
+                borderWidth: 1,
+                borderRadius: 16,
+                padding: 24,
+                alignItems: 'center',
+                gap: 10,
+              }}
+            >
+              <Ionicons name="document-text-outline" size={30} color={theme.textMuted} />
+              <Text style={{ color: theme.textMuted, fontSize: 13, textAlign: 'center' }}>
+                {state.debts.length === 0
+                  ? 'لا توجد ديون أو أمانات مسجلة بعد'
+                  : 'لا توجد نتائج مطابقة للبحث أو التصفية الحالية'}
+              </Text>
+              {(debtSearch || debtFilter !== 'all') && (
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  accessibilityLabel="إعادة ضبط فلاتر الديون"
+                  style={[styles.saveBtn, { backgroundColor: theme.primary }, styles.touchTarget]}
+                  onPress={() => {
+                    setDebtSearch('');
+                    setDebtFilter('all');
+                  }}
+                >
+                  <Text style={styles.saveBtnText}>إعادة ضبط الفلاتر</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+          ) : (
+          <PagedRows items={filteredDebts} label="الديون" disabled={saving} resetKey={JSON.stringify([debtSearch, debtFilter])}>{(debt) => {
             const pct =
               debt.totalAmount > 0
                 ? Math.min(
@@ -781,9 +873,14 @@ export const ProceduresDebtsScreen: React.FC = () => {
                             accessibilityLabel={`حذف دفعة ${formatMoney(inst.amount, debt.currency)}`}
                             disabled={saving}
                             style={[styles.touchTarget, { padding: 6, marginLeft: 8 }]}
-                            onPress={async () => {
-                              await submit(() => deleteDebtInstallment(debt.id, inst.id));
-                            }}
+                            onPress={() =>
+                              setDeleteTarget({
+                                kind: 'installment',
+                                debtId: debt.id,
+                                installmentId: inst.id,
+                                label: `دفعة ${formatMoney(inst.amount, debt.currency)} من دين ${debt.personName}`,
+                              })
+                            }
                           >
                             <Ionicons name="trash-outline" size={16} color={theme.danger} />
                           </TouchableOpacity>
@@ -833,7 +930,13 @@ export const ProceduresDebtsScreen: React.FC = () => {
                       },
                       styles.touchTarget,
                     ]}
-                    onPress={async () => await submit(() => deleteDebt(debt.id))}
+                    onPress={() =>
+                      setDeleteTarget({
+                        kind: 'debt',
+                        id: debt.id,
+                        label: `دين ${debt.personName} (${formatMoney(debt.totalAmount, debt.currency)})`,
+                      })
+                    }
                   >
                     <Ionicons
                       name="trash-outline"
@@ -844,7 +947,8 @@ export const ProceduresDebtsScreen: React.FC = () => {
                 </View>
               </View>
             );
-          }}</PagedRows>}
+          }}</PagedRows>
+          )}
         </>
       ) : (
         /* Financial Procedures Tab */
@@ -863,7 +967,72 @@ export const ProceduresDebtsScreen: React.FC = () => {
             </Text>
           </TouchableOpacity>
 
-          {<PagedRows items={state.procedures} label="الإجراءات" disabled={saving}>{(proc) => {
+          <TextInput
+            accessibilityLabel="البحث في الإجراءات المالية"
+            accessibilityHint="ابحث باسم الإجراء أو المصرف أو الرقم المرجعي"
+            editable={!saving}
+            style={[
+              styles.input,
+              {
+                backgroundColor: theme.card,
+                borderColor: theme.border,
+                color: theme.text,
+                marginBottom: 10,
+              },
+              styles.touchTarget,
+            ]}
+            value={procSearch}
+            onChangeText={setProcSearch}
+            placeholder="بحث باسم الإجراء أو المصرف أو المرجع..."
+            placeholderTextColor={theme.textMuted}
+          />
+          <CalmDropdown
+            disabled={saving}
+            label="تصفية الإجراءات"
+            compact
+            value={procFilter}
+            options={[
+              { value: 'all', label: `كل الإجراءات (${state.procedures.length})`, icon: 'list-outline' },
+              { value: 'active', label: 'النشطة وقيد التنفيذ', icon: 'time-outline' },
+              { value: 'completed', label: 'المكتملة والمنتهية', icon: 'checkmark-done-outline' },
+            ]}
+            onSelect={(val) => setProcFilter(val as any)}
+          />
+
+          {filteredProcedures.length === 0 ? (
+            <View
+              style={{
+                backgroundColor: theme.card,
+                borderColor: theme.border,
+                borderWidth: 1,
+                borderRadius: 16,
+                padding: 24,
+                alignItems: 'center',
+                gap: 10,
+              }}
+            >
+              <Ionicons name="checkbox-outline" size={30} color={theme.textMuted} />
+              <Text style={{ color: theme.textMuted, fontSize: 13, textAlign: 'center' }}>
+                {state.procedures.length === 0
+                  ? 'لا توجد إجراءات مالية مسجلة بعد'
+                  : 'لا توجد إجراءات مطابقة للبحث أو التصفية الحالية'}
+              </Text>
+              {(procSearch || procFilter !== 'all') && (
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  accessibilityLabel="إعادة ضبط فلاتر الإجراءات"
+                  style={[styles.saveBtn, { backgroundColor: theme.primary }, styles.touchTarget]}
+                  onPress={() => {
+                    setProcSearch('');
+                    setProcFilter('all');
+                  }}
+                >
+                  <Text style={styles.saveBtnText}>إعادة ضبط الفلاتر</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+          ) : (
+          <PagedRows items={filteredProcedures} label="الإجراءات" disabled={saving} resetKey={JSON.stringify([procSearch, procFilter])}>{(proc) => {
             const doneCount = proc.stages.filter((s) => s.completed).length;
             const totalCount = proc.stages.length || 1;
             const pct = Math.round((doneCount / totalCount) * 100);
@@ -1059,7 +1228,13 @@ export const ProceduresDebtsScreen: React.FC = () => {
                         </Text>
                       </TouchableOpacity>
                       <TouchableOpacity style={styles.touchTarget} accessibilityRole="button" accessibilityState={{ disabled: saving }} accessibilityLabel={`حذف إجراء ${proc.title}`} disabled={saving}
-                        onPress={async () => await submit(() => deleteProcedure(proc.id))}
+                        onPress={() =>
+                          setDeleteTarget({
+                            kind: 'procedure',
+                            id: proc.id,
+                            label: `الإجراء المالي "${proc.title}"`,
+                          })
+                        }
                       >
                         <Ionicons
                           name="trash-outline"
@@ -1072,7 +1247,8 @@ export const ProceduresDebtsScreen: React.FC = () => {
                 </View>
               </View>
             );
-          }}</PagedRows>}
+          }}</PagedRows>
+          )}
         </>
       )}
 
@@ -1084,7 +1260,7 @@ export const ProceduresDebtsScreen: React.FC = () => {
         onRequestClose={() => setNewDebtModal(false)}
       >
         <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={[styles.modalBackdrop, { backgroundColor: theme.overlay }]}
         >
           <ScrollView
@@ -1582,7 +1758,7 @@ export const ProceduresDebtsScreen: React.FC = () => {
         onRequestClose={() => setActiveDebtForPay(null)}
       >
         <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={[styles.modalBackdrop, { backgroundColor: theme.overlay }]}
         >
           <View
@@ -1911,7 +2087,7 @@ export const ProceduresDebtsScreen: React.FC = () => {
         onRequestClose={() => setNewProcModal(false)}
       >
         <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={[styles.modalBackdrop, { backgroundColor: theme.overlay }]}
         >
           <ScrollView
@@ -2143,6 +2319,68 @@ export const ProceduresDebtsScreen: React.FC = () => {
           if (d) setActiveDebtForPay(d);
         }}
       />
+      {/* Delete Confirmation Modal */}
+      <Modal
+        visible={Boolean(deleteTarget)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setDeleteTarget(null)}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={[styles.modalBackdrop, { backgroundColor: theme.overlay }]}
+        >
+          <View
+            style={[
+              styles.modalCard,
+              { backgroundColor: theme.card, borderColor: theme.border },
+            ]}
+          >
+            <Text accessibilityRole="header" style={[styles.modalTitle, { color: theme.danger }]}>
+              تأكيد الحذف
+            </Text>
+            <Text style={[styles.modalSub, { color: theme.textSecondary }]}>
+              {deleteTarget ? `هل أنت متأكد من حذف ${deleteTarget.label}؟` : ''}
+            </Text>
+            <View style={styles.modalActions}>
+              <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel="إلغاء الحذف"
+                accessibilityState={{ disabled: saving }}
+                disabled={saving}
+                style={[
+                  styles.cancelBtn,
+                  { backgroundColor: theme.cardAlt, borderColor: theme.border },
+                  styles.touchTarget,
+                ]}
+                onPress={() => setDeleteTarget(null)}
+              >
+                <Text style={[styles.cancelBtnText, { color: theme.textSecondary }]}>إلغاء</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel="تأكيد الحذف نهائياً"
+                accessibilityState={{ disabled: saving }}
+                disabled={saving}
+                style={[styles.saveBtn, { backgroundColor: theme.danger }, styles.touchTarget]}
+                onPress={async () => {
+                  const target = deleteTarget;
+                  if (!target) return;
+                  const ok =
+                    target.kind === 'debt'
+                      ? await submit(() => deleteDebt(target.id))
+                      : target.kind === 'installment'
+                      ? await submit(() => deleteDebtInstallment(target.debtId, target.installmentId))
+                      : await submit(() => deleteProcedure(target.id));
+                  if (ok) setDeleteTarget(null);
+                }}
+              >
+                <Text style={styles.saveBtnText}>حذف نهائي</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
     </ScrollView>
   );
 };

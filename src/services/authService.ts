@@ -5,6 +5,7 @@ import { SerialQueue } from './serialQueue';
 import { clearAuthTokenStorage, getAuthTokenStorage } from './authTokenStorage';
 import { isAuthStorageKey, mayRemoveLegacyAuthValue } from './nativeAuthStorageCore';
 import { NATIVE_OAUTH_REDIRECT, nativeOAuthFailure, performNativeOAuth, type NativeOAuthFailure } from './nativeOAuthCore';
+import { CENTRAL_SERVER_ONLY } from './centralStoragePolicy';
 import { INITIAL_MALI_STATE } from '../data/initialData';
 import { AuthProviderType, AuthUser, SupabaseConfig } from '../types/mali';
 
@@ -193,10 +194,7 @@ export async function getStoredAuthSession(config?: Partial<SupabaseConfig>): Pr
 
     const rawLocal = await AsyncStorage.getItem(MALI_AUTH_SESSION_KEY);
     if (rawLocal) {
-      const parsed = JSON.parse(rawLocal) as AuthUser;
-      if (parsed && parsed.isLocalOnly === true && parsed.id === 'local-offline-guest') {
-        return parsed;
-      }
+      // Never silently auto-restore unverified guest sessions from plaintext device storage.
       await AsyncStorage.removeItem(MALI_AUTH_SESSION_KEY);
     }
   } catch {
@@ -269,6 +267,9 @@ export async function savePersistedSessionUser(
  * معزول تماماً ولا يمنح أي صلاحيات وصول إلى قاعدة البيانات السحابية
  */
 async function startOfflineGuestSessionImpl(): Promise<AuthUser> {
+  if (CENTRAL_SERVER_ONLY) {
+    throw new Error('الدخول المحلي غير متاح؛ يلزم تسجيل الدخول بحساب موثق.');
+  }
   await purgeLegacyInsecureStorage();
   const guestUser: AuthUser = {
     id: 'local-offline-guest',
@@ -478,7 +479,7 @@ export async function resetPasswordByEmail(
     const redirectTo =
       Platform.OS === 'web' && typeof window !== 'undefined'
         ? `${window.location.origin}${window.location.pathname}`
-        : undefined;
+        : NATIVE_OAUTH_REDIRECT;
 
     const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
       redirectTo,
@@ -488,7 +489,7 @@ export async function resetPasswordByEmail(
       return {
         success: false,
         ok: false,
-        message: 'تعذر إرسال رابط استعادة كلمة المرور. تحقق من الاتصال ثم أعد المحاولة.',
+        message: 'تعذر إرسال رابط أو رمز استعادة كلمة المرور. تحقق من الاتصال ثم أعد المحاولة.',
       };
     }
 
@@ -496,7 +497,7 @@ export async function resetPasswordByEmail(
       success: true,
       ok: true,
       message:
-        'تم إرسال رابط آمن لإعادة تعيين كلمة المرور إلى بريدك الإلكتروني عبر Supabase Auth.',
+        'تم إرسال بريد الاستعادة (الرابط أو رمز التحقق) إلى بريدك الإلكتروني عبر Supabase Auth.',
     };
   } catch {
     return {
@@ -549,6 +550,118 @@ export async function resetUserPasswordLocal(
   }
 
   return resetPasswordByEmail(email, supabaseConfig);
+}
+
+/**
+ * التحقق من رمز الاستعادة المُرسل للبريد وتعيين كلمة مرور جديدة عبر Supabase Auth (لنظام Android والويب).
+ */
+export async function verifyPasswordRecoveryOtp(
+  email: string,
+  token: string,
+  newPassword: string,
+  supabaseConfig?: Partial<SupabaseConfig>
+): Promise<AuthResponse> {
+  await purgeLegacyInsecureStorage();
+  const cleanEmail = email.trim().toLowerCase();
+  const cleanToken = token.trim();
+  if (!cleanEmail || !cleanEmail.includes('@')) {
+    return { success: false, ok: false, message: 'يرجى إدخال بريد إلكتروني صحيح.' };
+  }
+  if (!cleanToken || cleanToken.length < 6) {
+    return { success: false, ok: false, message: 'يرجى إدخال رمز التحقق المُرسل إلى بريدك (6 أرقام فأكثر).' };
+  }
+  const strength = validatePasswordStrength(newPassword);
+  if (!strength.valid) {
+    return {
+      success: false,
+      ok: false,
+      message: strength.message || 'كلمة المرور الجديدة يجب أن تكون 8 خانات على الأقل.',
+    };
+  }
+  try {
+    const supabase = getSharedSupabaseClient(supabaseConfig);
+    const { data, error } = await supabase.auth.verifyOtp({
+      email: cleanEmail,
+      token: cleanToken,
+      type: 'recovery',
+    });
+    if (error || !data?.user) {
+      return {
+        success: false,
+        ok: false,
+        message: 'رمز التحقق غير صحيح أو منتهي الصلاحية. اطلب رمزاً جديداً ثم أعد المحاولة.',
+      };
+    }
+    const { data: updatedData, error: updateError } = await supabase.auth.updateUser({
+      password: newPassword,
+    });
+    if (updateError) {
+      return {
+        success: false,
+        ok: false,
+        message: 'تعذر تحديث كلمة المرور بعد التحقق. أعد المحاولة.',
+      };
+    }
+    const authUser = mapSupabaseUserToAuthUser(updatedData?.user || data.user);
+    await saveLocalSessionSummary(authUser);
+    return {
+      success: true,
+      ok: true,
+      user: authUser,
+      message: 'تم التحقق وتحديث كلمة المرور بنجاح.',
+    };
+  } catch {
+    return {
+      success: false,
+      ok: false,
+      message: 'تعذر الاتصال بخادم المصادقة. تحقق من الاتصال ثم أعد المحاولة.',
+    };
+  }
+}
+
+export async function changeAccountPassword(
+  newPassword: string,
+  supabaseConfig?: Partial<SupabaseConfig>
+): Promise<AuthResponse> {
+  await purgeLegacyInsecureStorage();
+  const strength = validatePasswordStrength(newPassword);
+  if (!strength.valid) {
+    return {
+      success: false,
+      ok: false,
+      message: strength.message || 'كلمة المرور يجب أن تكون 8 خانات على الأقل.',
+    };
+  }
+  try {
+    const supabase = getSharedSupabaseClient(supabaseConfig);
+    const { data: sessionData } = await supabase.auth.getSession();
+    if (!sessionData?.session?.user) {
+      return {
+        success: false,
+        ok: false,
+        message: 'يلزم وجود جلسة موثّقة نشطة لتغيير كلمة المرور.',
+      };
+    }
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
+    if (error) {
+      return {
+        success: false,
+        ok: false,
+        message: 'تعذر تحديث كلمة المرور على الخادم. أعد تسجيل الدخول وحاول مجدداً.',
+      };
+    }
+    return {
+      success: true,
+      ok: true,
+      message: 'تم تحديث كلمة المرور في حسابك السحابي بنجاح.',
+    };
+  } catch {
+    return {
+      success: false,
+      ok: false,
+      message: 'تعذر الاتصال بخادم المصادقة.',
+    };
+  }
 }
 
 /**

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "reviewDate": "2026-10-27",
-  "auditLimit": "node-forge now resolves to the official registry release 1.4.1 and is covered by npm audit; integrity checks remain mandatory for the local Metro glob matcher and decoder substitutions.",
+  "reviewDate": "2026-12-02",
+  "auditLimit": "node-forge now resolves to the official registry release 1.4.4 and is covered by npm audit; integrity checks remain mandatory for the local Metro glob matcher and decoder substitutions.",
   "matcher": {
     "identity": "@mali/metro-glob-matcher@1.0.0",
     "contract": "metro-file-map watcher micromatch.some only",
@@ -24,7 +24,7 @@
   },
   "consumers": {
     "@expo/cli": {
-      "version": "57.0.30",
+      "version": "57.0.35",
       "files": {
         "build/src/utils/codesigning.js": "935fadac6f1dc56bc088acb04416d1fc83bd70505f368b87dd210d0aa4617de2",
         "build/src/run/ios/codeSigning/Security.js": "af3f12dfb57ef87ae4cb3903af4398eeb034750c08d4fe523bc6a7d3062998b2"

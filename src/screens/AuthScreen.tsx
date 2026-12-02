@@ -16,9 +16,10 @@ import { AuthUser, SupabaseConfig } from '../types/mali';
 import { useMali } from '../context/MaliContext';
 import {
   launchSocialOAuthWindow,
-  resetUserPasswordLocal,
+  resetPasswordByEmail,
   signInWithEmail,
   signUpWithEmail,
+  verifyPasswordRecoveryOtp,
 } from '../services/authService';
 
 interface AuthScreenProps {
@@ -38,6 +39,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [recoveryCode, setRecoveryCode] = useState('');
+  const [recoveryStep, setRecoveryStep] = useState<'request' | 'verify'>('request');
   const [showPassword, setShowPassword] = useState(false);
 
   const [loading, setLoading] = useState(false);
@@ -88,12 +91,26 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     if (mode === 'forgot') {
       setLoading(true);
       try {
-        const res = await resetUserPasswordLocal(email, password, supabaseConfig);
-        if (!res.success) {
-          setErrorMessage(res.message);
+        if (recoveryStep === 'request') {
+          const res = await resetPasswordByEmail(email, supabaseConfig);
+          if (!res.success) {
+            setErrorMessage(res.message);
+          } else {
+            setSuccessMessage(res.message);
+            setRecoveryStep('verify');
+          }
         } else {
-          setSuccessMessage(res.message);
-          setMode('login');
+          const res = await verifyPasswordRecoveryOtp(email, recoveryCode, password, supabaseConfig);
+          if (!res.success) {
+            setErrorMessage(res.message);
+          } else if (res.user) {
+            onAuthenticated(res.user);
+          } else {
+            setSuccessMessage(res.message);
+            setMode('login');
+            setRecoveryStep('request');
+            setRecoveryCode('');
+          }
         }
       } finally {
         setLoading(false);
@@ -122,7 +139,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   return (
     <KeyboardAvoidingView
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
       style={{ flex: 1 }}
     >
       <ScrollView
@@ -179,12 +196,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           ]}
         >
           <TouchableOpacity
+            accessibilityRole="tab"
+            accessibilityLabel="تبويب تسجيل الدخول"
+            accessibilityState={{ selected: mode === 'login' }}
             style={[
               styles.modeTab,
               mode === 'login' && { backgroundColor: theme.primary },
             ]}
             onPress={() => {
               setMode('login');
+              setRecoveryStep('request');
               setErrorMessage(null);
               setSuccessMessage(null);
             }}
@@ -200,12 +221,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           </TouchableOpacity>
 
           <TouchableOpacity
+            accessibilityRole="tab"
+            accessibilityLabel="تبويب إنشاء حساب جديد"
+            accessibilityState={{ selected: mode === 'register' }}
             style={[
               styles.modeTab,
               mode === 'register' && { backgroundColor: theme.primary },
             ]}
             onPress={() => {
               setMode('register');
+              setRecoveryStep('request');
               setErrorMessage(null);
               setSuccessMessage(null);
             }}
@@ -272,6 +297,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             >
               <Ionicons name="person-outline" size={18} color={theme.textMuted} />
               <TextInput
+                accessibilityLabel="الاسم الكامل"
                 style={[styles.input, { color: theme.text }]}
                 value={fullName}
                 onChangeText={setFullName}
@@ -293,6 +319,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         >
           <Ionicons name="mail-outline" size={18} color={theme.textMuted} />
           <TextInput
+            accessibilityLabel="البريد الإلكتروني"
             style={[styles.input, { color: theme.text }]}
             keyboardType="email-address"
             autoCapitalize="none"
@@ -316,6 +343,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             >
               <Ionicons name="call-outline" size={18} color={theme.textMuted} />
               <TextInput
+                accessibilityLabel="رقم الهاتف اختياري"
                 style={[styles.input, { color: theme.text }]}
                 keyboardType="phone-pad"
                 value={phone}
@@ -327,38 +355,75 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           </>
         )}
 
-        <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
-          {mode === 'forgot'
-            ? 'الرقم السري الجديد (6 خانات على الأقل)'
-            : 'الرقم السري'}
-        </Text>
-        <View
-          style={[
-            styles.inputWrapper,
-            { backgroundColor: theme.surfaceSoft, borderColor: theme.border },
-          ]}
-        >
-          <TouchableOpacity onPress={() => setShowPassword(!showPassword)}>
-            <Ionicons
-              name={showPassword ? 'eye-off-outline' : 'eye-outline'}
-              size={18}
-              color={theme.textMuted}
-            />
-          </TouchableOpacity>
-          <TextInput
-            style={[styles.input, { color: theme.text }]}
-            secureTextEntry={!showPassword}
-            value={password}
-            onChangeText={setPassword}
-            placeholder="••••••••"
-            placeholderTextColor={theme.textMuted}
-          />
-          <Ionicons
-            name="lock-closed-outline"
-            size={18}
-            color={theme.textMuted}
-          />
-        </View>
+        {mode === 'forgot' && recoveryStep === 'verify' && (
+          <>
+            <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
+              رمز التحقق المرسل بالبريد (6 خانات فأكثر)
+            </Text>
+            <View
+              style={[
+                styles.inputWrapper,
+                { backgroundColor: theme.surfaceSoft, borderColor: theme.border },
+              ]}
+            >
+              <Ionicons name="shield-checkmark-outline" size={18} color={theme.textMuted} />
+              <TextInput
+                accessibilityLabel="رمز التحقق لاستعادة كلمة المرور"
+                style={[styles.input, { color: theme.text }]}
+                keyboardType="number-pad"
+                value={recoveryCode}
+                onChangeText={setRecoveryCode}
+                placeholder="أدخل رمز التحقق..."
+                placeholderTextColor={theme.textMuted}
+              />
+            </View>
+          </>
+        )}
+
+        {(mode !== 'forgot' || recoveryStep === 'verify') && (
+          <>
+            <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
+              {mode === 'forgot'
+                ? 'الرقم السري الجديد (8 خانات على الأقل)'
+                : mode === 'register'
+                ? 'الرقم السري (8 خانات على الأقل)'
+                : 'الرقم السري'}
+            </Text>
+            <View
+              style={[
+                styles.inputWrapper,
+                { backgroundColor: theme.surfaceSoft, borderColor: theme.border },
+              ]}
+            >
+              <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel={showPassword ? 'إخفاء الرقم السري' : 'إظهار الرقم السري'}
+                style={{ minHeight: MIN_TOUCH_TARGET, minWidth: MIN_TOUCH_TARGET, justifyContent: 'center', alignItems: 'center' }}
+                onPress={() => setShowPassword(!showPassword)}
+              >
+                <Ionicons
+                  name={showPassword ? 'eye-off-outline' : 'eye-outline'}
+                  size={18}
+                  color={theme.textMuted}
+                />
+              </TouchableOpacity>
+              <TextInput
+                accessibilityLabel={mode === 'forgot' ? 'الرقم السري الجديد' : 'الرقم السري'}
+                style={[styles.input, { color: theme.text }]}
+                secureTextEntry={!showPassword}
+                value={password}
+                onChangeText={setPassword}
+                placeholder="••••••••"
+                placeholderTextColor={theme.textMuted}
+              />
+              <Ionicons
+                name="lock-closed-outline"
+                size={18}
+                color={theme.textMuted}
+              />
+            </View>
+          </>
+        )}
 
         {mode === 'register' && (
           <>
@@ -372,6 +437,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               ]}
             >
               <TextInput
+                accessibilityLabel="تأكيد الرقم السري"
                 style={[styles.input, { color: theme.text }]}
                 secureTextEntry={!showPassword}
                 value={confirmPassword}
@@ -390,10 +456,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
         {mode === 'login' && (
           <TouchableOpacity
-            style={styles.forgotLinkRow}
+            accessibilityRole="button"
+            accessibilityLabel="استعادة الرقم السري"
+            style={[styles.forgotLinkRow, { minHeight: MIN_TOUCH_TARGET, justifyContent: 'center' }]}
             onPress={() => {
               setMode('forgot');
+              setRecoveryStep('request');
               setErrorMessage(null);
+              setSuccessMessage(null);
             }}
           >
             <Text style={[styles.forgotLinkText, { color: theme.primary }]}>
@@ -402,11 +472,35 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           </TouchableOpacity>
         )}
 
+        {mode === 'forgot' && (
+          <TouchableOpacity
+            accessibilityRole="button"
+            accessibilityLabel={recoveryStep === 'request' ? 'لدي رمز التحقق بالفعل' : 'طلب رمز استعادة جديد'}
+            style={[styles.forgotLinkRow, { minHeight: MIN_TOUCH_TARGET, justifyContent: 'center' }]}
+            onPress={() => {
+              setRecoveryStep((s) => (s === 'request' ? 'verify' : 'request'));
+              setErrorMessage(null);
+            }}
+          >
+            <Text style={[styles.forgotLinkText, { color: theme.primary }]}>
+              {recoveryStep === 'request' ? 'لدي رمز تحقق بالفعل ← أدخله الآن' : 'إرسال رمز استعادة جديد للبريد'}
+            </Text>
+          </TouchableOpacity>
+        )}
+
         {/* Primary Submit Button */}
         <TouchableOpacity
           style={[styles.submitBtn, { backgroundColor: theme.primary }]}
           accessibilityRole="button"
-          accessibilityLabel={mode === 'register' ? 'إنشاء الحساب والدخول' : mode === 'forgot' ? 'تحديث الرقم السري' : 'تسجيل الدخول بالبريد الإلكتروني'}
+          accessibilityLabel={
+            mode === 'register'
+              ? 'إنشاء الحساب والدخول'
+              : mode === 'forgot'
+              ? recoveryStep === 'request'
+                ? 'إرسال رمز الاستعادة'
+                : 'تأكيد الرمز وتحديث الرقم السري'
+              : 'تسجيل الدخول بالبريد الإلكتروني'
+          }
           onPress={handleEmailAuth}
           disabled={loading}
         >
@@ -429,7 +523,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             {mode === 'register'
               ? 'إنشاء الحساب والدخول'
               : mode === 'forgot'
-              ? 'تحديث الرقم السري'
+              ? recoveryStep === 'request'
+                ? 'إرسال رابط / رمز الاستعادة'
+                : 'تأكيد الرمز وتحديث الرقم السري'
               : 'تسجيل الدخول بالبريد الإلكتروني'}
           </Text>
         </TouchableOpacity>

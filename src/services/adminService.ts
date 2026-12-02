@@ -100,6 +100,25 @@ async function authorizedAdminClient(
 /**
  * Gets the current system maintenance mode status from memory cache.
  */
+const maintenanceListeners = new Set<(active: boolean) => void>();
+
+export function subscribeEmergencyMaintenance(listener: (active: boolean) => void): () => void {
+  maintenanceListeners.add(listener);
+  return () => {
+    maintenanceListeners.delete(listener);
+  };
+}
+
+function notifyMaintenanceListeners(): void {
+  for (const listener of maintenanceListeners) {
+    try {
+      listener(isEmergencyMaintenanceMode);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
 export function getEmergencyMaintenanceState(): {
   active: boolean;
   reason?: string;
@@ -128,6 +147,7 @@ export async function syncEmergencyMaintenanceState(
     if (!error && data?.value) {
       isEmergencyMaintenanceMode = Boolean(data.value.active);
       emergencyMaintenanceReason = data.value.reason || undefined;
+      notifyMaintenanceListeners();
     }
   } catch {
     // Retain previous state on network failure
@@ -174,6 +194,7 @@ export async function setEmergencyMaintenanceMode(
   emergencyMaintenanceReason = targetEnabled
     ? (targetReason || 'صيانة طارئة مجدولة من قِبل مالك النظام.')
     : undefined;
+  notifyMaintenanceListeners();
 
   return {
     success: true,

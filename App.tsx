@@ -1,8 +1,15 @@
 import React from 'react';
-import { View,Text,ActivityIndicator } from 'react-native';
+import { View, Text, ActivityIndicator, I18nManager } from 'react-native';
 import { Stack } from 'expo-router';
 import { MaliProvider,useMali } from './src/context/MaliContext';
 import { canEnterVault } from './src/navigation/routes';
+
+if (I18nManager && typeof I18nManager.allowRTL === 'function') {
+  I18nManager.allowRTL(true);
+  if (!I18nManager.isRTL && typeof I18nManager.forceRTL === 'function') {
+    I18nManager.forceRTL(true);
+  }
+}
 
 export function MaliSessionNavigator() {
   const {currentUser,isLoading,authCleanupPending,theme}=useMali();

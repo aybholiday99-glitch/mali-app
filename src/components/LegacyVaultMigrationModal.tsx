@@ -151,9 +151,9 @@ export const LegacyVaultMigrationModal: React.FC<LegacyVaultMigrationModalProps>
             )}
 
             {errorMessage && (
-              <View style={styles.errorBox}>
-                <Ionicons name="alert-circle" size={18} color="#DC2626" />
-                <Text style={styles.errorText}>{errorMessage}</Text>
+              <View style={[styles.errorBox, { backgroundColor: theme.dangerSoft, borderColor: theme.danger }]}>
+                <Ionicons name="alert-circle" size={18} color={theme.danger} />
+                <Text style={[styles.errorText, { color: theme.danger }]}>{errorMessage}</Text>
               </View>
             )}
 

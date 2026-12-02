@@ -17,6 +17,7 @@ import { RecoveryArchivePanel } from '../components/RecoveryArchivePanel';
 import { createSafeDiagnostics } from '../services/diagnosticsCore';
 import { pickBackupFile, type BackupFileResult } from '../utils/backupFilePicker';
 import { CENTRAL_SERVER_ONLY } from '../services/centralStoragePolicy';
+import { sanitizeSyncMessage } from '../utils/syncMessage';
 import {
   exportFileOrShare,
   generateDealsCsv,
@@ -40,19 +41,6 @@ const formatArabicSyncTime = (timestamp?: string): string | null => {
   } catch {
     return null;
   }
-};
-
-const sanitizeSyncMessage = (msg?: string | null): string | null => {
-  if (!msg) return null;
-  let sanitized = msg;
-  sanitized = sanitized.replace(/https?:\/\/[^\s)]+/g, '');
-  sanitized = sanitized.replace(/[A-Za-z0-9_-]{25,}/g, '');
-  sanitized = sanitized.replace(/PGRST\w+/gi, '');
-  sanitized = sanitized.replace(/error:\s*/gi, '');
-  sanitized = sanitized.replace(/\{[^{}]*\}|\[[^[\]]*\]/g, '');
-  sanitized = sanitized.replace(/\s+/g, ' ').trim();
-  if (!sanitized) return null;
-  return sanitized;
 };
 
 interface CloudModalProps {

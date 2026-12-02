@@ -8,10 +8,10 @@ import {
   ActivityIndicator,
   Switch,
   TextInput,
-  Alert,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useMali } from '../context/MaliContext';
+import { CENTRAL_SERVER_ONLY } from '../services/centralStoragePolicy';
 import {
   verifyAdminRoleOnServer,
   fetchAdminSystemMetrics,
@@ -174,8 +174,8 @@ export const AdminDashboardScreen: React.FC<AdminDashboardScreenProps> = ({
       {/* Header */}
       <View style={[styles.header, { backgroundColor: theme.headerBg, borderBottomColor: theme.border }]}>
         <View style={styles.headerTitleRow}>
-          <View style={[styles.shieldBadge, { backgroundColor: '#FEF3C7' }]}>
-            <Ionicons name="shield-checkmark" size={20} color="#D97706" />
+          <View style={[styles.shieldBadge, { backgroundColor: theme.warningSoft }]}>
+            <Ionicons name="shield-checkmark" size={20} color={theme.warning} />
           </View>
           <View>
             <Text style={[styles.headerTitle, { color: theme.text }]}>
@@ -258,8 +258,8 @@ export const AdminDashboardScreen: React.FC<AdminDashboardScreenProps> = ({
 
       {/* Status banner */}
       {statusMessage && (
-        <View style={styles.statusBanner}>
-          <Text style={styles.statusBannerText}>{statusMessage}</Text>
+        <View style={[styles.statusBanner, { backgroundColor: theme.successSoft, borderBottomColor: theme.border, borderBottomWidth: 1 }]}>
+          <Text accessibilityRole="alert" style={[styles.statusBannerText, { color: theme.success }]}>{statusMessage}</Text>
         </View>
       )}
 
@@ -280,9 +280,9 @@ export const AdminDashboardScreen: React.FC<AdminDashboardScreenProps> = ({
                   styles.healthCard,
                   {
                     backgroundColor:
-                      metrics.systemHealth === 'healthy' ? '#ECFDF5' : '#FEF2F2',
+                      metrics.systemHealth === 'healthy' ? theme.successSoft : theme.dangerSoft,
                     borderColor:
-                      metrics.systemHealth === 'healthy' ? '#A7F3D0' : '#FECACA',
+                      metrics.systemHealth === 'healthy' ? theme.success : theme.danger,
                   },
                 ]}
               >
@@ -293,7 +293,7 @@ export const AdminDashboardScreen: React.FC<AdminDashboardScreenProps> = ({
                       : 'alert-circle'
                   }
                   size={24}
-                  color={metrics.systemHealth === 'healthy' ? '#059669' : '#DC2626'}
+                  color={metrics.systemHealth === 'healthy' ? theme.success : theme.danger}
                 />
                 <View style={{ flex: 1 }}>
                   <Text
@@ -302,8 +302,8 @@ export const AdminDashboardScreen: React.FC<AdminDashboardScreenProps> = ({
                       {
                         color:
                           metrics.systemHealth === 'healthy'
-                            ? '#065F46'
-                            : '#991B1B',
+                            ? theme.success
+                            : theme.danger,
                       },
                     ]}
                   >
@@ -314,15 +314,10 @@ export const AdminDashboardScreen: React.FC<AdminDashboardScreenProps> = ({
                   <Text
                     style={[
                       styles.healthSub,
-                      {
-                        color:
-                          metrics.systemHealth === 'healthy'
-                            ? '#047857'
-                            : '#B91C1C',
-                      },
+                      { color: theme.textSecondary },
                     ]}
                   >
-                    قاعدة بيانات Supabase مؤمّنة بسياسات RLS، ولا توجد تسريبات أو اختراقات.
+                    قاعدة بيانات Supabase مؤمّنة بسياسات RLS، وجميع العمليات محمية بالعزل المركزي.
                   </Text>
                 </View>
               </View>
@@ -409,9 +404,11 @@ export const AdminDashboardScreen: React.FC<AdminDashboardScreenProps> = ({
                 </View>
 
                 <View style={styles.ruleItem}>
-                  <Ionicons name="checkmark-done" size={18} color="#059669" />
+                  <Ionicons name={CENTRAL_SERVER_ONLY ? 'checkmark-done' : 'time-outline'} size={18} color={CENTRAL_SERVER_ONLY ? theme.success : theme.warning} />
                   <Text style={[styles.ruleText, { color: theme.textSecondary }]}>
-                    منع التخزين المحلي (Central Server Only): هاتف العميل لا يحتفظ بأي سجلات مالية بعد إغلاق الجلسة.
+                    {CENTRAL_SERVER_ONLY
+                      ? 'منع التخزين المحلي (Central Server Only) مُفعّل: هاتف العميل لا يحتفظ بأي سجلات مالية دائمة.'
+                      : 'الوضع الانتقالي الحالي: تتوفر المزامنة المحلية الآمنة ريثما يُفعّل خيار التخزين المركزي الصارم للإنتاج.'}
                   </Text>
                 </View>
 
@@ -497,7 +494,7 @@ export const AdminDashboardScreen: React.FC<AdminDashboardScreenProps> = ({
                         styles.statusPill,
                         {
                           backgroundColor:
-                            u.status === 'active' ? '#ECFDF5' : '#FEF2F2',
+                            u.status === 'active' ? theme.successSoft : theme.dangerSoft,
                         },
                       ]}
                     >
@@ -506,7 +503,7 @@ export const AdminDashboardScreen: React.FC<AdminDashboardScreenProps> = ({
                           styles.statusPillText,
                           {
                             color:
-                              u.status === 'active' ? '#059669' : '#DC2626',
+                              u.status === 'active' ? theme.success : theme.danger,
                           },
                         ]}
                       >
@@ -537,15 +534,15 @@ export const AdminDashboardScreen: React.FC<AdminDashboardScreenProps> = ({
                   style={[
                     styles.mfaCard,
                     {
-                      backgroundColor: mfaStatus.currentLevel === 'aal2' ? '#ECFDF5' : '#F9FAFB',
-                      borderColor: mfaStatus.currentLevel === 'aal2' ? '#A7F3D0' : '#E5E7EB',
+                      backgroundColor: mfaStatus.currentLevel === 'aal2' ? theme.successSoft : theme.card,
+                      borderColor: mfaStatus.currentLevel === 'aal2' ? theme.success : theme.border,
                     },
                   ]}
                 >
                   <Ionicons
                     name={mfaStatus.currentLevel === 'aal2' ? 'shield-checkmark' : 'shield-outline'}
                     size={22}
-                    color={mfaStatus.currentLevel === 'aal2' ? '#059669' : '#4B5563'}
+                    color={mfaStatus.currentLevel === 'aal2' ? theme.success : theme.textSecondary}
                   />
                   <View style={{ flex: 1 }}>
                     <Text style={[styles.mfaTitle, { color: theme.text }]}>
@@ -624,40 +621,43 @@ export const AdminDashboardScreen: React.FC<AdminDashboardScreenProps> = ({
               <View
                 style={[
                   styles.emergencyCard,
-                  { backgroundColor: '#FFFBEB', borderColor: '#FDE68A' },
+                  { backgroundColor: theme.warningSoft, borderColor: theme.warning },
                 ]}
               >
-                <Ionicons name="warning" size={32} color="#D97706" />
-                <Text style={styles.emergencyTitle}>
+                <Ionicons name="warning" size={32} color={theme.warning} />
+                <Text style={[styles.emergencyTitle, { color: theme.text }]}>
                   إيقاف المزامنة والعمليات مؤقتاً لحالات الطوارئ
                 </Text>
-                <Text style={styles.emergencySub}>
+                <Text style={[styles.emergencySub, { color: theme.textSecondary }]}>
                   في حال تفعيل هذا الخيار، سيتم رفض أي عمليات رفع أو تعديل جديدة من
                   تطبيقات العملاء مع إظهار رسالة الصيانة، لحين الانتهاء من التحديثات.
                 </Text>
 
                 <View style={styles.switchRow}>
-                  <Text style={styles.switchLabel}>
+                  <Text style={[styles.switchLabel, { color: theme.text }]}>
                     وضع الصيانة الطارئة: {maintenanceSwitch ? 'مُفعّل' : 'مُعطّل'}
                   </Text>
                   <Switch
                     value={maintenanceSwitch}
                     onValueChange={handleToggleMaintenance}
-                    trackColor={{ false: '#D1D5DB', true: '#DC2626' }}
+                    trackColor={{ false: theme.border, true: theme.danger }}
                   />
                 </View>
 
-                <Text style={styles.inputLabel}>سبب الصيانة (يظهر للعملاء):</Text>
+                <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>سبب الصيانة (يظهر للعملاء):</Text>
                 <TextInput
-                  style={styles.reasonInput}
+                  accessibilityLabel="سبب وضع الصيانة المركزية"
+                  style={[styles.reasonInput, { backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.text, minHeight: MIN_TOUCH_TARGET }]}
                   value={maintenanceReasonText}
                   onChangeText={setMaintenanceReasonText}
                   placeholder="صيانة دورية مجدولة لتحديث الخوادم..."
-                  placeholderTextColor="#9CA3AF"
+                  placeholderTextColor={theme.textMuted}
                 />
 
                 <TouchableOpacity
-                  style={styles.saveReasonBtn}
+                  accessibilityRole="button"
+                  accessibilityLabel="حفظ إعدادات الطوارئ على الخادم"
+                  style={[styles.saveReasonBtn, { backgroundColor: theme.warning }]}
                   onPress={async () => {
                     if (!currentUser || authorizedScope !== adminScope) return;
                     try {
@@ -668,9 +668,8 @@ export const AdminDashboardScreen: React.FC<AdminDashboardScreenProps> = ({
                         maintenanceReasonText
                       );
                       setStatusMessage(res.message);
-                      Alert.alert('تم الحفظ', res.message);
                     } catch (err: any) {
-                      Alert.alert('خطأ', err.message || 'تعذر حفظ إعدادات الطوارئ على الخادم.');
+                      setStatusMessage(err?.message || 'تعذر حفظ إعدادات الطوارئ على الخادم.');
                     }
                   }}
                 >
@@ -1003,7 +1002,7 @@ const styles = StyleSheet.create({
     maxWidth: 320,
   },
   retryBtn: {
-    flexDirection: 'row',
+    flexDirection: 'row-reverse',
     alignItems: 'center',
     gap: 6,
     paddingVertical: 10,

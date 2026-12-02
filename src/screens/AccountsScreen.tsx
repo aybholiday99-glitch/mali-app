@@ -3,7 +3,7 @@ import { useFinancialSubmission, FinancialSaveNotice } from '../hooks/useFinanci
 import { nextSubmissionKey } from '../services/submissionKey';
 import { financialPreview, parseFinancialInput } from '../utils/financialInput';
 import { proportionalMoney, addMoney } from '../services/financialEngine';
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -42,6 +42,16 @@ export const AccountsScreen: React.FC = () => {
 
 
   const [filterType, setFilterType] = useState<'all' | 'cash' | 'bank'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [accountToDelete, setAccountToDelete] = useState<Account | null>(null);
+  const [exportStatusMessage, setExportStatusMessage] = useState<string | null>(null);
+  const exportTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (exportTimerRef.current) clearTimeout(exportTimerRef.current);
+    };
+  }, []);
 
   // Add Account Modal
   const [addModalVisible, setAddModalVisible] = useState(false);
@@ -92,21 +102,45 @@ export const AccountsScreen: React.FC = () => {
     setChequeAmount(''); setDiscountPct(''); setTrAmountStr('');
   });
 
-  const filteredAccounts = state.accounts.filter((a) => {
-    if (filterType === 'cash') return a.isCash;
-    if (filterType === 'bank') return !a.isCash;
-    return true;
-  });
+  const filteredAccounts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return state.accounts.filter((a) => {
+      if (filterType === 'cash' && !a.isCash) return false;
+      if (filterType === 'bank' && a.isCash) return false;
+      if (!q) return true;
+      return (
+        a.name.toLowerCase().includes(q) ||
+        a.bankName.toLowerCase().includes(q) ||
+        (a.accountNumber || '').toLowerCase().includes(q)
+      );
+    });
+  }, [state.accounts, filterType, searchQuery]);
 
-  const totalCashLyd = state.accounts
-    .filter((a) => a.currency === 'LYD' && a.isCash)
-    .reduce((s, a) => s + a.balance, 0);
-  const totalBankLyd = state.accounts
-    .filter((a) => a.currency === 'LYD' && !a.isCash)
-    .reduce((s, a) => s + a.balance, 0);
-  const totalUsd = state.accounts
-    .filter((a) => a.currency === 'USD')
-    .reduce((s, a) => s + a.balance, 0);
+  const txCountMap = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of state.transactions) {
+      counts.set(t.accountId, (counts.get(t.accountId) || 0) + 1);
+      if (t.targetAccountId && t.targetAccountId !== t.accountId) {
+        counts.set(t.targetAccountId, (counts.get(t.targetAccountId) || 0) + 1);
+      }
+    }
+    return counts;
+  }, [state.transactions]);
+
+  const { totalCashLyd, totalBankLyd, totalUsd } = useMemo(
+    () => ({
+      totalCashLyd: state.accounts
+        .filter((a) => a.currency === 'LYD' && a.isCash)
+        .reduce((s, a) => s + a.balance, 0),
+      totalBankLyd: state.accounts
+        .filter((a) => a.currency === 'LYD' && !a.isCash)
+        .reduce((s, a) => s + a.balance, 0),
+      totalUsd: state.accounts
+        .filter((a) => a.currency === 'USD')
+        .reduce((s, a) => s + a.balance, 0),
+    }),
+    [state.accounts]
+  );
 
   const chequeValue = parseFinancialInput(chequeAmount);
   const discountValue = parseFinancialInput(discountPct);
@@ -196,9 +230,14 @@ export const AccountsScreen: React.FC = () => {
     setTrNotes('');
   };
 
-  const handleExportAccountCsv = (acc: Account) => {
+  const handleExportAccountCsv = async (acc: Account) => {
     const csv = generateTransactionsCsv(state, acc.id);
-    exportFileOrShare(`كشف_حساب_${acc.name}.csv`, csv);
+    const ok = await exportFileOrShare(`كشف_حساب_${acc.name}.csv`, csv);
+    if (exportTimerRef.current) clearTimeout(exportTimerRef.current);
+    setExportStatusMessage(
+      ok ? `تم تجهيز ومشاركة كشف حساب ${acc.name} بنجاح.` : 'تعذر تصدير كشف الحساب في الوضع الحالي أو أُلغيت العملية.'
+    );
+    exportTimerRef.current = setTimeout(() => setExportStatusMessage(null), 4000);
   };
 
   const fromAccObj = state.accounts.find((a) => a.id === trFromId);
@@ -212,6 +251,23 @@ export const AccountsScreen: React.FC = () => {
       contentContainerStyle={styles.content}
     >
       <FinancialSaveNotice error={submissionError} />
+      {exportStatusMessage ? (
+        <View
+          style={{
+            marginBottom: 12,
+            paddingVertical: 10,
+            paddingHorizontal: 14,
+            borderRadius: 12,
+            borderWidth: 1,
+            borderColor: theme.primary,
+            backgroundColor: theme.primarySoft,
+          }}
+        >
+          <Text style={{ color: theme.primary, fontSize: 13, fontWeight: '600', textAlign: 'right' }}>
+            {exportStatusMessage}
+          </Text>
+        </View>
+      ) : null}
       {/* Compact Summary Header Strip */}
       <View
         style={[
@@ -353,11 +409,62 @@ export const AccountsScreen: React.FC = () => {
         </View>
       </View>
 
+      {/* Search Bar */}
+      <TextInput
+        accessibilityLabel="البحث في الحسابات"
+        accessibilityHint="ابحث باسم الحساب أو المصرف أو الرقم"
+        editable={!saving}
+        style={[
+          styles.input,
+          {
+            backgroundColor: theme.card,
+            borderColor: theme.border,
+            color: theme.text,
+            marginBottom: 12,
+          },
+          styles.touchTarget,
+        ]}
+        value={searchQuery}
+        onChangeText={setSearchQuery}
+        placeholder="ابحث باسم الحساب أو المصرف..."
+        placeholderTextColor={theme.textMuted}
+      />
+
       {/* Accounts List */}
-      {<PagedRows items={filteredAccounts} label="الحسابات" disabled={saving} resetKey={filterType}>{(acc) => {
-        const txCount = state.transactions.filter(
-          (t) => t.accountId === acc.id || t.targetAccountId === acc.id
-        ).length;
+      {filteredAccounts.length === 0 ? (
+        <View
+          style={[
+            styles.accountCard,
+            { backgroundColor: theme.card, borderColor: theme.border, alignItems: 'center', paddingVertical: 24, gap: 10 },
+          ]}
+        >
+          <Ionicons name="wallet-outline" size={30} color={theme.textMuted} />
+          <Text style={[styles.summaryLabel, { color: theme.textMuted, fontSize: 13 }]}>
+            {state.accounts.length === 0
+              ? 'لا توجد حسابات مسجلة بعد'
+              : 'لا توجد حسابات مطابقة للبحث أو التصفية الحالية'}
+          </Text>
+          <TouchableOpacity
+            accessibilityRole="button"
+            accessibilityLabel={state.accounts.length === 0 ? 'إضافة أول حساب' : 'إعادة ضبط البحث والتصفية'}
+            style={[styles.primaryBtn, { flex: 0, backgroundColor: theme.primary }, styles.touchTarget]}
+            onPress={() => {
+              if (state.accounts.length === 0) {
+                setAddModalVisible(true);
+              } else {
+                setSearchQuery('');
+                setFilterType('all');
+              }
+            }}
+          >
+            <Text style={styles.primaryBtnText}>
+              {state.accounts.length === 0 ? '+ إضافة أول حساب' : 'إعادة ضبط التصفية'}
+            </Text>
+          </TouchableOpacity>
+        </View>
+      ) : (
+      <PagedRows items={filteredAccounts} label="الحسابات" disabled={saving} resetKey={`${filterType}:${searchQuery}`}>{(acc) => {
+        const txCount = txCountMap.get(acc.id) || 0;
 
         return (
           <View
@@ -502,7 +609,7 @@ export const AccountsScreen: React.FC = () => {
                       },
                       styles.touchTarget,
                     ]}
-                    onPress={async () => await submit(() => deleteAccount(acc.id))}
+                    onPress={() => setAccountToDelete(acc)}
                   >
                     <Ionicons
                       name="trash-outline"
@@ -515,7 +622,8 @@ export const AccountsScreen: React.FC = () => {
             </View>
           </View>
         );
-      }}</PagedRows>}
+      }}</PagedRows>
+      )}
 
       {/* Modal 0: Direct Transfer Between Accounts (تحويل مباشر بين حساباتي) */}
       <Modal
@@ -525,7 +633,7 @@ export const AccountsScreen: React.FC = () => {
         onRequestClose={() => setTransferModalVisible(false)}
       >
         <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={[styles.modalBackdrop, { backgroundColor: theme.overlay }]}
         >
           <View
@@ -664,7 +772,7 @@ export const AccountsScreen: React.FC = () => {
         onRequestClose={() => setLiqModalVisible(false)}
       >
         <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={[styles.modalBackdrop, { backgroundColor: theme.overlay }]}
         >
           <View
@@ -862,7 +970,7 @@ export const AccountsScreen: React.FC = () => {
         onRequestClose={() => setAddModalVisible(false)}
       >
         <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={[styles.modalBackdrop, { backgroundColor: theme.overlay }]}
         >
           <ScrollView
@@ -1070,7 +1178,7 @@ export const AccountsScreen: React.FC = () => {
         onRequestClose={() => setEditingAccount(null)}
       >
         <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={[styles.modalBackdrop, { backgroundColor: theme.overlay }]}
         >
           <View
@@ -1137,6 +1245,66 @@ export const AccountsScreen: React.FC = () => {
                 </TouchableOpacity>
               </View>
             </ScrollView>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Modal 4: Confirm Account Deletion */}
+      <Modal
+        visible={Boolean(accountToDelete)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setAccountToDelete(null)}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={[styles.modalBackdrop, { backgroundColor: theme.overlay }]}
+        >
+          <View
+            style={[
+              styles.modalCard,
+              { backgroundColor: theme.card, borderColor: theme.border },
+            ]}
+          >
+            <Text accessibilityRole="header" style={[styles.modalTitle, { color: theme.danger }]}>
+              تأكيد حذف الحساب
+            </Text>
+            <Text style={[styles.modalSub, { color: theme.textSecondary }]}>
+              {accountToDelete
+                ? `هل أنت متأكد من حذف حساب "${accountToDelete.name}" برصيد ${formatMoney(accountToDelete.balance, accountToDelete.currency)}؟`
+                : ''}
+            </Text>
+            <View style={styles.modalActions}>
+              <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel="إلغاء حذف الحساب"
+                accessibilityState={{ disabled: saving }}
+                disabled={saving}
+                style={[
+                  styles.cancelBtn,
+                  { backgroundColor: theme.cardAlt, borderColor: theme.border },
+                  styles.touchTarget,
+                ]}
+                onPress={() => setAccountToDelete(null)}
+              >
+                <Text style={[styles.cancelBtnText, { color: theme.textSecondary }]}>إلغاء</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel="تأكيد حذف الحساب نهائياً"
+                accessibilityState={{ disabled: saving }}
+                disabled={saving}
+                style={[styles.saveBtn, { backgroundColor: theme.danger }, styles.touchTarget]}
+                onPress={async () => {
+                  const target = accountToDelete;
+                  if (!target) return;
+                  if (!await submit(() => deleteAccount(target.id))) return;
+                  setAccountToDelete(null);
+                }}
+              >
+                <Text style={styles.saveBtnText}>حذف نهائي</Text>
+              </TouchableOpacity>
+            </View>
           </View>
         </KeyboardAvoidingView>
       </Modal>

@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   Account,
@@ -28,7 +28,8 @@ import {
   type LegacyVaultSummary,
   type MigrationStepStatus,
 } from '../services/legacyVaultMigrationService';
-import { getEmergencyMaintenanceState } from '../services/adminService';
+import { getEmergencyMaintenanceState, subscribeEmergencyMaintenance } from '../services/adminService';
+import { clearReceiptUrlCache } from '../services/receiptStorage';
 import { appendFinancialAudit, financialOperationId } from '../services/financialAudit';
 import type { FinancialAuditMetadata } from '../types/financialAudit';
 import { financialDate } from '../services/financialDate';
@@ -294,9 +295,14 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
   const [isMigratingLegacy, setIsMigratingLegacy] = useState<boolean>(false);
   const [migrationStepStatus, setMigrationStepStatus] = useState<MigrationStepStatus | null>(null);
   const [migrationError, setMigrationError] = useState<string | null>(null);
+  const [isEmergencyMaintenance, setIsEmergencyMaintenance] = useState<boolean>(() => getEmergencyMaintenanceState().active);
+  const mountedProvider = useRef(true);
   const pendingLogoutConfig = useRef<SupabaseConfig | null>(null);
 
-  const theme = isDarkMode ? CALM_DARK_THEME : CALM_LIGHT_THEME;
+  const theme = useMemo(
+    () => (isDarkMode ? CALM_DARK_THEME : CALM_LIGHT_THEME),
+    [isDarkMode]
+  );
 
   const scope = useRef(new SessionScope());
   const [mutationSession, setMutationSession] = useState({ generation: 0, userId: null as string | null });
@@ -404,16 +410,23 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
     foreground.current = active; activateWorker();
   }, () => syncWorker.current?.wake()), []);
 
+  useEffect(() => subscribeEmergencyMaintenance((active) => {
+    if (mountedProvider.current) setIsEmergencyMaintenance(active);
+  }), []);
+
   useEffect(() => {
+    mountedProvider.current = true;
     const activeScope = scope.current;
     const boot = activeScope.capture();
     let mounted = true;
     (async () => {
       try {
-        // Callback exchange must finish before looking up the persisted session.
-        const callbackUser = await consumeOAuthRedirectIfPresent(INITIAL_MALI_STATE.supabaseConfig);
+        // Callback exchange must finish before looking up the persisted session, while theme can be fetched in parallel.
+        const [callbackUser, savedTheme] = await Promise.all([
+          consumeOAuthRedirectIfPresent(INITIAL_MALI_STATE.supabaseConfig),
+          AsyncStorage.getItem(THEME_KEY),
+        ]);
         const savedUser = callbackUser || await getPersistedSessionUser(INITIAL_MALI_STATE.supabaseConfig);
-        const savedTheme = await AsyncStorage.getItem(THEME_KEY);
         if (!mounted || !activeScope.isCurrent(boot)) return;
         if (savedTheme === 'dark') setIsDarkMode(true);
         if (savedUser) loginUser(savedUser);
@@ -423,31 +436,32 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
         if (mounted && activeScope.isCurrent(boot)) setIsLoading(false);
       }
     })();
-    return () => { mounted = false; activeScope.begin(null); conflictRequest.current?.abort(); syncWorker.current?.dispose(); };
+    return () => { mounted = false; mountedProvider.current = false; activeScope.begin(null); conflictRequest.current?.abort(); syncWorker.current?.dispose(); };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const toggleTheme = () => {
+  const toggleTheme = useCallback(() => {
     setIsDarkMode((prev) => {
       const next = !prev;
       AsyncStorage.setItem(THEME_KEY, next ? 'dark' : 'light').catch(() => {});
       return next;
     });
-  };
+  }, []);
 
   async function commitPendingMutation(): Promise<boolean> {
     const staged = pendingMutation.current;
     if (!staged || !scope.current.isCurrent(staged.token) || staged.configId !== syncConfigIdentity(stateRef.current.supabaseConfig)) return false;
     setMutationStatus({ phase: 'saving' }); setLastSyncMessage(null);
     const { user, token, next, revision, configId } = staged;
+    const maintenance = getEmergencyMaintenanceState();
+    if (user && !user.isLocalOnly && maintenance.active) {
+      pendingMutation.current = null;
+      setMutationStatus({ phase: 'storage-error' });
+      setLastSyncMessage(maintenance.reason || 'العمليات المالية متوقفة مؤقتاً: وضع الصيانة الطارئة مفعل حالياً.');
+      return false;
+    }
     if (CENTRAL_SERVER_ONLY) {
       if (!user || user.isLocalOnly) return false;
-      const maintenance = getEmergencyMaintenanceState();
-      if (maintenance.active) {
-        setMutationStatus({ phase: 'storage-error' });
-        setLastSyncMessage(maintenance.reason || 'العمليات المالية متوقفة مؤقتاً: وضع الصيانة الطارئة مفعل حالياً.');
-        return false;
-      }
       const confirmed = await centralSession.current.update(() => next);
       if (!scope.current.isCurrent(token) || pendingMutation.current !== staged) return false;
       pendingMutation.current = null;
@@ -1378,6 +1392,7 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
   };
 
   function loginUser(user: AuthUser) {
+    clearReceiptUrlCache();
     // Never let a new owner inherit the previous customer's in-memory vault.
     if (CENTRAL_SERVER_ONLY) centralSession.current.clear();
     if (CENTRAL_SERVER_ONLY && user.isLocalOnly) {
@@ -1584,6 +1599,7 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
   };
 
   function invalidateLocalSession() {
+    clearReceiptUrlCache();
     setLegacyVaultPendingMigration(null);
     setIsMigratingLegacy(false);
     setMigrationStepStatus(null);
@@ -1634,63 +1650,84 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, INITIAL_MALI_STATE.supabaseConfig), []);
 
+  const emergencyActive = isEmergencyMaintenance || getEmergencyMaintenanceState().active;
+
+  const contextValue = useMemo<MaliContextValue>(() => ({
+    state,
+    theme,
+    isDarkMode,
+    toggleTheme,
+    currentUser,
+    loginUser,
+    logoutUser,
+    isLoading,
+    isSyncing,
+    lastSyncMessage,
+    cloudSyncStatus,
+    mutationStatus,
+    mutationSessionGeneration: mutationSession.generation,
+    retryPendingMutation,
+    authCleanupPending,
+    updateMarketRates,
+    addContact,
+    updateContact,
+    deleteContact,
+    addAccount,
+    updateAccountBalance,
+    deleteAccount,
+    liquidateChequeToCash,
+    createUsdDeal,
+    recordDealSale,
+    updateDealBuyReceipts,
+    updateDealSaleReceipts,
+    deleteUsdDeal,
+    addTransaction,
+    deleteTransaction,
+    updateCategoryBudget,
+    addDebt,
+    addDebtInstallment,
+    deleteDebtInstallment,
+    deleteDebt,
+    addProcedure,
+    toggleProcedureStage,
+    addProcedureStage,
+    deleteProcedure,
+    updateSupabaseConfig,
+    syncToCloud,
+    pullFromCloud,
+    importStateJson,
+    inspectCloudConflict,
+    resolveCloudConflict,
+    legacyVaultPendingMigration,
+    isMigratingLegacy,
+    migrationStepStatus,
+    migrationError,
+    performLegacyVaultMigration,
+    cancelLegacyVaultMigration,
+    isEmergencyMaintenance: emergencyActive,
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [
+    state,
+    theme,
+    isDarkMode,
+    toggleTheme,
+    currentUser,
+    isLoading,
+    isSyncing,
+    lastSyncMessage,
+    cloudSyncStatus,
+    mutationStatus,
+    mutationSession.generation,
+    authCleanupPending,
+    legacyVaultPendingMigration,
+    isMigratingLegacy,
+    migrationStepStatus,
+    migrationError,
+    emergencyActive,
+  ]);
+
   return (
-    <MaliContext.Provider
-      value={{
-        state,
-        theme,
-        isDarkMode,
-        toggleTheme,
-        currentUser,
-        loginUser,
-        logoutUser,
-        isLoading,
-        isSyncing,
-        lastSyncMessage,
-        cloudSyncStatus,
-        mutationStatus,
-        mutationSessionGeneration: mutationSession.generation,
-        retryPendingMutation,
-        authCleanupPending,
-        updateMarketRates,
-        addContact,
-        updateContact,
-        deleteContact,
-        addAccount,
-        updateAccountBalance,
-        deleteAccount,
-        liquidateChequeToCash,
-        createUsdDeal,
-        recordDealSale,
-        updateDealBuyReceipts,
-        updateDealSaleReceipts,
-        deleteUsdDeal,
-        addTransaction,
-        deleteTransaction,
-        updateCategoryBudget,
-        addDebt,
-        addDebtInstallment,
-        deleteDebtInstallment,
-        deleteDebt,
-        addProcedure,
-        toggleProcedureStage,
-        addProcedureStage,
-        deleteProcedure,
-        updateSupabaseConfig,
-        syncToCloud,
-        pullFromCloud,
-        importStateJson,
-        inspectCloudConflict,
-        resolveCloudConflict,
-        legacyVaultPendingMigration,
-        isMigratingLegacy,
-        migrationStepStatus,
-        migrationError,
-        performLegacyVaultMigration,
-        cancelLegacyVaultMigration,
-        isEmergencyMaintenance: getEmergencyMaintenanceState().active,
-      }}
-    >
+    <MaliContext.Provider value={contextValue}>
       {children}
     </MaliContext.Provider>
   );

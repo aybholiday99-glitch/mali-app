@@ -7,10 +7,9 @@ import { basename, dirname, join, resolve } from 'node:path';
 
 const require = createRequire(import.meta.url);
 const xcode = require('xcode');
-// Resolve from the consumer itself, so a second root copy cannot hide an old nested UUID.
-const xcodeRequire = createRequire(require.resolve('xcode/package.json'));
-const uuid = xcodeRequire('uuid');
-const uuidManifest = JSON.parse(readFileSync(xcodeRequire.resolve('uuid/package.json'), 'utf8'));
+const xcodeManifestPath = require.resolve('xcode/package.json');
+const xcodeRequire = createRequire(xcodeManifestPath);
+const xcodeManifest = JSON.parse(readFileSync(xcodeManifestPath, 'utf8'));
 const mainGroupId = '111111111111111111111111';
 const projectId = '222222222222222222222222';
 
@@ -72,10 +71,12 @@ function withProject(action) {
   }
 }
 
-test('xcode resolves patched UUID 11.1.1 through its actual CommonJS dependency entry', () => {
-  assert.equal(uuidManifest.version, '11.1.1');
-  assert.match(xcodeRequire.resolve('uuid'), /[/\\]dist[/\\]cjs[/\\]index\.js$/);
-  assert.equal(typeof uuid.v4, 'function');
+test('xcode 4.x eliminates external uuid dependency and uses Node native crypto.randomUUID', () => {
+  assert.match(xcodeManifest.version, /^4\./);
+  assert.equal(xcodeManifest.dependencies?.uuid, undefined);
+  assert.throws(() => xcodeRequire.resolve('uuid'), /Cannot find module 'uuid'/);
+  const projectImpl = readFileSync(join(dirname(xcodeManifestPath), 'lib', 'pbxProject.js'), 'utf8');
+  assert.match(projectImpl, /crypto\.randomUUID\(/);
 });
 
 test('actual xcode UUID generation retains 24 uppercase hexadecimal characters without collisions', () => {
@@ -125,15 +126,12 @@ test('actual xcode parser, group/file edit and writer round-trip remain compatib
   });
 });
 
-test('installed patched UUID v5 rejects invalid output bounds without partially modifying buffers', () => {
-  for (const [length, offset] of [[8, 0], [16, 1], [32, 17], [32, -1]]) {
-    const output = new Uint8Array(length).fill(0xaa);
-    const before = output.slice();
-    assert.throws(() => uuid.v5('mali-toolchain', uuid.v5.DNS, output, offset), RangeError);
-    assert.deepEqual(output, before);
-  }
-  const validOutput = new Uint8Array(32).fill(0xaa);
-  uuid.v5('mali-toolchain', uuid.v5.DNS, validOutput, 16);
-  assert.deepEqual(validOutput.slice(0, 16), new Uint8Array(16).fill(0xaa));
-  assert.equal(uuid.stringify(validOutput, 16), uuid.v5('mali-toolchain', uuid.v5.DNS));
+test('xcode toolchain generates unique group identifiers without external uuid package', () => {
+  withProject((project) => {
+    const g1 = project.addPbxGroup(['One.ts'], 'GroupOne', 'GroupOne');
+    const g2 = project.addPbxGroup(['Two.ts'], 'GroupTwo', 'GroupTwo');
+    assert.match(g1.uuid, /^[A-F0-9]{24}$/);
+    assert.match(g2.uuid, /^[A-F0-9]{24}$/);
+    assert.notEqual(g1.uuid, g2.uuid);
+  });
 });

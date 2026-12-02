@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ScrollView, StyleSheet, Text, TouchableOpacity, View, type StyleProp, type ViewStyle } from 'react-native';
 import { useMali } from '../context/MaliContext';
 
@@ -22,8 +22,19 @@ export function PagedRows<T>({ items, label, children, resetKey = '', pageSize =
   const lastPage = Math.max(0, Math.ceil(items.length / size) - 1);
   const [position, setPosition] = useState({ scope, page: 0 });
   const page = position.scope === scope ? Math.min(position.page, lastPage) : 0;
-  // Clamp in the same render so a deletion/filter never exposes a stale or empty page.
-  if (position.scope !== scope || position.page !== page) setPosition({ scope, page });
+
+  // Synchronize clamped position asynchronously after commit without mutating state during render.
+  useEffect(() => {
+    if (position.scope === scope && position.page === page) return;
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) setPosition({ scope, page });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [position.scope, position.page, scope, page]);
+
   const start = page * size;
   const rows = items.slice(start, start + size).map((item, index) => children(item, start + index));
 
@@ -54,7 +65,7 @@ export function PagedRows<T>({ items, label, children, resetKey = '', pageSize =
     {horizontal
       ? <ScrollView horizontal showsHorizontalScrollIndicator={false} style={scrollStyle}>{rows}</ScrollView>
       : rows}
-    {controls}
+    {!horizontal && controls}
   </>;
 }
 

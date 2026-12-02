@@ -12,12 +12,59 @@ import { Ionicons } from '@expo/vector-icons';
 import { useMali } from '../context/MaliContext';
 import { pickReceiptImagesFromDevice } from '../utils/receiptPicker';
 import { MAX_RECEIPTS, type ReceiptSource } from '../utils/receiptCore';
+import {
+  isPrivateReceiptRef,
+  persistReceiptsToPrivateStorage,
+  resolveReceiptSignedUrl,
+} from '../services/receiptStorage';
 
 export { pickReceiptImagesFromDevice } from '../utils/receiptPicker';
 const EMPTY_RECEIPTS: string[] = [];
 
+const ResolvedReceiptImage: React.FC<{
+  uri: string;
+  style: any;
+  resizeMode?: 'cover' | 'contain' | 'stretch' | 'center';
+}> = ({ uri, style, resizeMode = 'cover' }) => {
+  const { theme, currentUser, state } = useMali();
+  const [resolved, setResolved] = useState<{ uri: string; url: string | null } | null>(null);
+
+  useEffect(() => {
+    if (!isPrivateReceiptRef(uri)) return;
+    let active = true;
+    void resolveReceiptSignedUrl(uri, currentUser, state?.supabaseConfig).then((url) => {
+      if (active) setResolved({ uri, url });
+    });
+    return () => { active = false; };
+  }, [uri, currentUser, state?.supabaseConfig]);
+
+  const signedUri = !isPrivateReceiptRef(uri)
+    ? uri
+    : resolved?.uri === uri
+    ? resolved.url
+    : null;
+
+  if (!signedUri) {
+    return (
+      <View
+        style={[
+          style,
+          {
+            alignItems: 'center',
+            justifyContent: 'center',
+            backgroundColor: theme.cardAlt,
+          },
+        ]}
+      >
+        <Ionicons name="lock-closed-outline" size={18} color={theme.textMuted} />
+      </View>
+    );
+  }
+  return <Image source={{ uri: signedUri }} style={style} resizeMode={resizeMode} />;
+};
+
 function useReceiptSelection(images: string[], onChange?: (images: string[]) => void | boolean | Promise<void | boolean>) {
-  const { mutationSessionGeneration } = useMali();
+  const { mutationSessionGeneration, currentUser, state } = useMali();
   const mounted=useRef(true), locked=useRef(false), latestImages=useRef(images), imagesVersion=useRef(0);
   const generation=useRef(mutationSessionGeneration), pendingImages=useRef<string[] | null>(null);
   const [isPicking,setIsPicking]=useState(false);
@@ -56,7 +103,13 @@ function useReceiptSelection(images: string[], onChange?: (images: string[]) => 
       if (imagesVersion.current !== version || latestImages.current.length !== before.length || latestImages.current.some((image,index)=>image !== before[index])) {
         setMessage('تغيّرت الصور أثناء الاختيار. أعد إرفاق الصور المطلوبة.');return;
       }
-      await accept([...before,...result.images],token);
+      const persisted = await persistReceiptsToPrivateStorage(result.images, currentUser, state?.supabaseConfig);
+      if (!mounted.current || generation.current !== token) return;
+      if (!persisted.ok) {
+        setMessage(persisted.message || 'تعذر حفظ الصور في التخزين المحمي.');
+        return;
+      }
+      await accept([...before,...persisted.images],token);
     } catch { if (mounted.current && generation.current===token) setMessage('تعذر إرفاق الصور بالخزنة. حاول مجدداً.');
     } finally { if(generation.current===token){locked.current=false;if (mounted.current) setIsPicking(false);} }
   };
@@ -142,8 +195,8 @@ export const ReceiptAttachmentField: React.FC<ReceiptAttachmentFieldProps> = ({
                 accessibilityRole="button"
                 accessibilityLabel={`عرض صورة الإيصال ${idx + 1}`}
               >
-                <Image
-                  source={{ uri }}
+                <ResolvedReceiptImage
+                  uri={uri}
                   style={styles.thumbImage}
                   resizeMode="cover"
                 />
@@ -228,8 +281,8 @@ export const ReceiptInlineStrip: React.FC<ReceiptInlineStripProps> = ({
             accessibilityRole="button"
             accessibilityLabel={`عرض ${compactLabel} (${images.length})`}
           >
-            <Image
-              source={{ uri: images[0] }}
+            <ResolvedReceiptImage
+              uri={images[0]}
               style={styles.miniThumb}
               resizeMode="cover"
             />
@@ -346,12 +399,18 @@ const ReceiptViewerContent: React.FC<ReceiptViewerModalProps> = ({
 }) => {
   const { theme } = useMali();
   const [currentIndex, setCurrentIndex] = useState(initialIndex);
+  const [zoomScale, setZoomScale] = useState(1);
 
   if (!visible || images.length === 0) return null;
   const boundedIndex = Math.max(0, Math.min(currentIndex, images.length - 1));
 
   const activeUri =
     images[boundedIndex] || images[0];
+
+  const selectIndex = (idx: number) => {
+    setCurrentIndex(idx);
+    setZoomScale(1);
+  };
 
   return (
     <Modal
@@ -443,18 +502,57 @@ const ReceiptViewerContent: React.FC<ReceiptViewerModalProps> = ({
             </View>
           </View>
 
-          {/* Main Image Preview */}
+          {/* Main Image Preview with Pinch/Button Zoom */}
           <View
             style={[
               styles.imageStage,
               { backgroundColor: theme.bg, borderColor: theme.border },
             ]}
           >
-            <Image
-              source={{ uri: activeUri }}
-              style={styles.fullImage}
-              resizeMode="contain"
-            />
+            <ScrollView
+              maximumZoomScale={4}
+              minimumZoomScale={1}
+              showsVerticalScrollIndicator={false}
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={{
+                flexGrow: 1,
+                alignItems: 'center',
+                justifyContent: 'center',
+                width: `${zoomScale * 100}%`,
+                height: `${zoomScale * 100}%`,
+              }}
+              style={{ width: '100%', height: '100%' }}
+            >
+              <ResolvedReceiptImage
+                uri={activeUri}
+                style={styles.fullImage}
+                resizeMode="contain"
+              />
+            </ScrollView>
+          </View>
+
+          <View style={styles.viewerZoomRow}>
+            <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityLabel="تصغير صورة الإيصال"
+              disabled={zoomScale <= 1}
+              onPress={() => setZoomScale((z) => Math.max(1, Number((z - 0.5).toFixed(1))))}
+              style={[styles.zoomBtn, { backgroundColor: theme.cardAlt, borderColor: theme.border, opacity: zoomScale <= 1 ? 0.5 : 1 }]}
+            >
+              <Ionicons name="remove" size={18} color={theme.text} />
+            </TouchableOpacity>
+            <Text style={{ fontSize: 12, fontWeight: '600', color: theme.textSecondary }}>
+              التكبير: {Math.round(zoomScale * 100)}%
+            </Text>
+            <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityLabel="تكبير صورة الإيصال"
+              disabled={zoomScale >= 3}
+              onPress={() => setZoomScale((z) => Math.min(3, Number((z + 0.5).toFixed(1))))}
+              style={[styles.zoomBtn, { backgroundColor: theme.cardAlt, borderColor: theme.border, opacity: zoomScale >= 3 ? 0.5 : 1 }]}
+            >
+              <Ionicons name="add" size={18} color={theme.text} />
+            </TouchableOpacity>
           </View>
 
           {/* Thumbnails Switcher if multiple */}
@@ -469,7 +567,9 @@ const ReceiptViewerContent: React.FC<ReceiptViewerModalProps> = ({
                 return (
                   <TouchableOpacity
                     key={idx}
-                    onPress={() => setCurrentIndex(idx)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`اختيار صورة الإيصال رقم ${idx + 1}`}
+                    onPress={() => selectIndex(idx)}
                     style={[
                       styles.viewerThumbItem,
                       {
@@ -480,8 +580,8 @@ const ReceiptViewerContent: React.FC<ReceiptViewerModalProps> = ({
                       },
                     ]}
                   >
-                    <Image
-                      source={{ uri: imgUri }}
+                    <ResolvedReceiptImage
+                      uri={imgUri}
                       style={styles.viewerThumbImg}
                       resizeMode="cover"
                     />
@@ -675,6 +775,21 @@ const styles = StyleSheet.create({
   fullImage: {
     width: '100%',
     height: '100%',
+  },
+  viewerZoomRow: {
+    flexDirection: 'row-reverse',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 12,
+    marginTop: 10,
+  },
+  zoomBtn: {
+    minWidth: 48,
+    minHeight: 48,
+    borderRadius: 10,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   viewerThumbBar: {
     flexDirection: 'row-reverse',

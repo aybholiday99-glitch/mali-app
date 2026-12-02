@@ -285,6 +285,23 @@ export function isDebtTransaction(tx: Partial<Transaction> | null | undefined): 
   return false;
 }
 
+/** Canonical LYD operating expenses + cheque liquidation fees (excludes debt principal and USD deal trades). */
+export function calculateOperatingExpensesLyd(transactions: readonly Transaction[]): number {
+  let total = 0;
+  for (const t of transactions) {
+    if (
+      t.currency === 'LYD' &&
+      ((t.type === 'expense' && !isDebtTransaction(t)) || t.type === 'cheque_liquidation')
+    ) {
+      total = summarySum(
+        total,
+        t.type === 'cheque_liquidation' ? (t.feeAmount || 0) : moneySum(t.amount, t.feeAmount || 0)
+      );
+    }
+  }
+  return total;
+}
+
 export function calculateUsdDealCostBasis(deal: UsdDeal, usdAmount: number): number {
   if (!validMoney(usdAmount) || usdAmount <= 0 || usdAmount > deal.remainingUsd) return NaN;
   const allocated = moneySum(...deal.sales.map((sale) => sale.costBasisLyd));
@@ -1637,6 +1654,34 @@ export function reconcileDashboardSummary(
 
 type BackupRecord = Record<string, unknown>;
 
+const MAX_STORED_RECEIPT_CHARS = 410_000;
+
+function sanitizeReceiptArray(value: unknown, strict: boolean): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > 4) {
+    if (strict) throw new Error('مرفقات الإيصالات غير صالحة أو تتجاوز الحد الأقصى (4).');
+    return undefined;
+  }
+  const safe: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== 'string' || !entry.trim() || entry.length > MAX_STORED_RECEIPT_CHARS) {
+      if (strict) throw new Error('صيغة مرفق الإيصال أو حجمه غير صالح.');
+      continue;
+    }
+    const trimmed = entry.trim();
+    const isPrivateRef =
+      /^mali-receipt:\/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/[A-Za-z0-9._/-]+$/i.test(trimmed) &&
+      !trimmed.includes('..');
+    const isRasterDataUrl = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed);
+    if (!isPrivateRef && !isRasterDataUrl) {
+      if (strict) throw new Error('رابط أو صيغة الإيصال غير مصرح بها.');
+      continue;
+    }
+    safe.push(trimmed);
+  }
+  return safe;
+}
+
 function validateFinancialBackup(parsed: BackupRecord): void {
   const requireRecords = (value: unknown, name: string): BackupRecord[] => {
     if (!Array.isArray(value) || value.some((item) => !item || typeof item !== 'object' || Array.isArray(item))) {
@@ -1717,11 +1762,13 @@ function validateFinancialBackup(parsed: BackupRecord): void {
     }
     if (tx.dealId && !dealById.has(tx.dealId)) throw new Error('مرجع صفقة مفقود.');
     if (tx.debtId && !debtById.has(tx.debtId)) throw new Error('مرجع دين مفقود.');
+    sanitizeReceiptArray(tx.receiptImages, true);
   }
   for (const deal of deals) {
     contactRef(deal.contactId);
     accountRef(deal.sourceLydAccountId, 'LYD');
     accountRef(deal.usdHoldingAccountId, 'USD');
+    sanitizeReceiptArray(deal.buyReceiptImages, true);
     const totalUsd = amount(deal, 'totalUsdBought');
     const totalCost = amount(deal, 'totalLydCost');
     if (totalUsd <= 0 || typeof deal.buyRate !== 'number' || roundRate(deal.buyRate) <= 0 ||
@@ -1736,6 +1783,7 @@ function validateFinancialBackup(parsed: BackupRecord): void {
     const sales = requireRecords(deal.sales, 'مبيعات الصفقة');
     for (const sale of sales) {
       contactRef(sale.contactId);
+      sanitizeReceiptArray(sale.receiptImages, true);
       if (saleIds.has(sale.id) || sale.dealId !== deal.id ||
         (sale.isPersonalTake !== undefined && typeof sale.isPersonalTake !== 'boolean')) {
         throw new Error('مرجع بيع مكرر أو غير صالح.');
@@ -1894,6 +1942,7 @@ export function validateAndSanitizeBackupPayload(
         amount: roundMoney(Math.max(0, Number(t.amount) || 0)),
         currency: t.currency === 'USD' ? 'USD' : 'LYD',
         feeAmount: t.feeAmount !== undefined ? roundMoney(Number(t.feeAmount) || 0) : undefined,
+        receiptImages: sanitizeReceiptArray(t.receiptImages, false),
         date: t.date || new Date().toISOString(),
       }));
 
@@ -1911,7 +1960,13 @@ export function validateAndSanitizeBackupPayload(
             remainingUsd: roundMoney(Number(d.remainingUsd) || 0),
             totalLydReceived: roundMoney(Number(d.totalLydReceived) || 0),
             realizedProfitLyd: roundMoney(Number(d.realizedProfitLyd) || 0),
-            sales: Array.isArray(d.sales) ? d.sales : [],
+            buyReceiptImages: sanitizeReceiptArray(d.buyReceiptImages, false),
+            sales: Array.isArray(d.sales)
+              ? d.sales.map((s: any) => ({
+                  ...s,
+                  receiptImages: sanitizeReceiptArray(s?.receiptImages, false),
+                }))
+              : [],
           }))
       : [];
 

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -11,6 +11,7 @@ import {
   KeyboardAvoidingView,
   Platform,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Ionicons } from '@expo/vector-icons';
 import { useMali } from '../context/MaliContext';
@@ -53,12 +54,26 @@ export const UnifiedContactProfileModal: React.FC<UnifiedContactProfileModalProp
   onAddTransfer,
 }) => {
   const { isSmallPhone } = useResponsiveLayout();
+  const insets = useSafeAreaInsets();
   const { state, theme, updateContact } = useMali();
   const [activeTab, setActiveTab] = useState<TabType>('all');
   const [exporting, setExporting] = useState(false);
   const [noteEditVisible, setNoteEditVisible] = useState(false);
   const [noteText, setNoteText] = useState('');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (statusTimerRef.current) clearTimeout(statusTimerRef.current);
+    };
+  }, []);
+
+  const flashStatus = (msg: string) => {
+    setStatusMessage(msg);
+    if (statusTimerRef.current) clearTimeout(statusTimerRef.current);
+    statusTimerRef.current = setTimeout(() => setStatusMessage(null), 3500);
+  };
 
   const profile = useMemo(() => {
     if (!contact) return null;
@@ -76,12 +91,10 @@ export const UnifiedContactProfileModal: React.FC<UnifiedContactProfileModalProp
       setExporting(true);
       const csv = generateContactStatementCsv(state, contact);
       const safeName = contact.name.replace(/[/\\?%*:|"<>]/g, '_');
-      await exportFileOrShare(`كشف_حساب_${safeName}.csv`, csv);
-      setStatusMessage('تم تصدير كشف الحساب بصيغة Excel/CSV بنجاح.');
-      setTimeout(() => setStatusMessage(null), 3000);
+      const ok = await exportFileOrShare(`كشف_حساب_${safeName}.csv`, csv);
+      flashStatus(ok ? 'تم تصدير كشف الحساب بصيغة Excel/CSV بنجاح.' : 'تعذر تصدير الملف أو أن التصدير معطل في الوضع المركزي.');
     } catch {
-      setStatusMessage('تعذر تصدير الملف.');
-      setTimeout(() => setStatusMessage(null), 3000);
+      flashStatus('تعذر تصدير الملف.');
     } finally {
       setExporting(false);
     }
@@ -90,12 +103,10 @@ export const UnifiedContactProfileModal: React.FC<UnifiedContactProfileModalProp
   const handleExportPdf = async () => {
     try {
       setExporting(true);
-      await printContactStatement(state, contact);
-      setStatusMessage('تم إنشاء وطباعة كشف الحساب الموحد PDF بنجاح.');
-      setTimeout(() => setStatusMessage(null), 3000);
+      const ok = await printContactStatement(state, contact);
+      flashStatus(ok ? 'تم إنشاء وطباعة كشف الحساب الموحد PDF بنجاح.' : 'تعذر توليد PDF أو أن التصدير معطل في الوضع المركزي.');
     } catch {
-      setStatusMessage('تعذر توليد كشف الحساب PDF.');
-      setTimeout(() => setStatusMessage(null), 3000);
+      flashStatus('تعذر توليد كشف الحساب PDF.');
     } finally {
       setExporting(false);
     }
@@ -105,11 +116,9 @@ export const UnifiedContactProfileModal: React.FC<UnifiedContactProfileModalProp
     try {
       await updateContact(contact.id, { notes: noteText.trim() || undefined });
       setNoteEditVisible(false);
-      setStatusMessage('تم تحديث الملاحظات بنجاح.');
-      setTimeout(() => setStatusMessage(null), 3000);
+      flashStatus('تم تحديث الملاحظات بنجاح.');
     } catch {
-      setStatusMessage('خطأ: تعذر حفظ الملاحظات.');
-      setTimeout(() => setStatusMessage(null), 3000);
+      flashStatus('خطأ: تعذر حفظ الملاحظات.');
     }
   };
 
@@ -129,7 +138,7 @@ export const UnifiedContactProfileModal: React.FC<UnifiedContactProfileModalProp
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
       <View style={[styles.container, { backgroundColor: theme.bg }]}>
         {/* Header Bar */}
-        <View style={[styles.header, { backgroundColor: theme.card, borderColor: theme.border }]}>
+        <View style={[styles.header, { backgroundColor: theme.card, borderColor: theme.border, paddingTop: Math.max(16, insets.top) }]}>
           <TouchableOpacity
             style={[styles.closeBtn, { backgroundColor: theme.cardAlt }]}
             onPress={onClose}
@@ -881,7 +890,7 @@ export const UnifiedContactProfileModal: React.FC<UnifiedContactProfileModalProp
         {/* Note Editor Modal */}
         <Modal visible={noteEditVisible} transparent animationType="fade" onRequestClose={() => setNoteEditVisible(false)}>
           <KeyboardAvoidingView
-            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
             style={[styles.noteModalBackdrop, { backgroundColor: theme.overlay }]}
           >
             <View style={[styles.noteModalCard, { backgroundColor: theme.card, borderColor: theme.border }]}>

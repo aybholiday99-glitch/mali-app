@@ -140,13 +140,14 @@ export const CalmDropdown: React.FC<CalmDropdownProps> = ({
         animationType="fade"
         onRequestClose={() => setOpen(false)}
       >
-        <TouchableOpacity
-          accessible={false}
-          focusable={false}
-          activeOpacity={1}
-          style={[styles.backdrop, { backgroundColor: theme.overlay }]}
-          onPress={() => setOpen(false)}
-        >
+        <View style={[styles.backdrop, { backgroundColor: theme.overlay }]}>
+          <TouchableOpacity
+            accessible={false}
+            focusable={false}
+            activeOpacity={1}
+            style={StyleSheet.absoluteFill}
+            onPress={() => setOpen(false)}
+          />
           <View
             accessibilityViewIsModal
             style={[
@@ -270,7 +271,7 @@ export const CalmDropdown: React.FC<CalmDropdownProps> = ({
               </PagedRows>
             </ScrollView>
           </View>
-        </TouchableOpacity>
+        </View>
       </Modal>}
     </View>
   );

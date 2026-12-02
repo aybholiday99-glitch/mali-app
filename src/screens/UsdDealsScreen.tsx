@@ -2,7 +2,7 @@ import { PagedRows } from '../components/PagedRows';
 import { useFinancialSubmission, FinancialSaveNotice } from '../hooks/useFinancialSubmission';
 import { nextSubmissionKey } from '../services/submissionKey';
 import { financialPreview, parseFinancialInput } from '../utils/financialInput';
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -50,12 +50,20 @@ export const UsdDealsScreen: React.FC = () => {
     'all'
   );
   const [searchQuery, setSearchQuery] = useState('');
+  const [exportStatusMessage, setExportStatusMessage] = useState<string | null>(null);
+  const exportTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const lydAccounts = state.accounts.filter((a) => a.currency === 'LYD');
-  const cashLydAccounts = lydAccounts.filter((a) => a.isCash);
-  const bankLydAccounts = lydAccounts.filter((a) => !a.isCash);
-  const usdAccounts = state.accounts.filter((a) => a.currency === 'USD');
-  const accountMap = new Map(state.accounts.map((a) => [a.id, a]));
+  useEffect(() => {
+    return () => {
+      if (exportTimerRef.current) clearTimeout(exportTimerRef.current);
+    };
+  }, []);
+
+  const lydAccounts = useMemo(() => state.accounts.filter((a) => a.currency === 'LYD'), [state.accounts]);
+  const cashLydAccounts = useMemo(() => lydAccounts.filter((a) => a.isCash), [lydAccounts]);
+  const bankLydAccounts = useMemo(() => lydAccounts.filter((a) => !a.isCash), [lydAccounts]);
+  const usdAccounts = useMemo(() => state.accounts.filter((a) => a.currency === 'USD'), [state.accounts]);
+  const accountMap = useMemo(() => new Map(state.accounts.map((a) => [a.id, a])), [state.accounts]);
 
   // New Deal Modal State (Buy Side)
   const [newDealModal, setNewDealModal] = useState(false);
@@ -138,50 +146,63 @@ export const UsdDealsScreen: React.FC = () => {
   });
 
   // KPIs
-  const totalRealizedProfit = state.deals.reduce(
-    (s, d) => s + d.realizedProfitLyd,
-    0
+  const totalRealizedProfit = useMemo(
+    () => state.deals.reduce((s, d) => s + d.realizedProfitLyd, 0),
+    [state.deals]
   );
-  const totalRemainingUsd = state.deals
-    .filter((d) => d.status !== 'closed')
-    .reduce((s, d) => s + d.remainingUsd, 0);
+  const totalRemainingUsd = useMemo(
+    () => state.deals.filter((d) => d.status !== 'closed').reduce((s, d) => s + d.remainingUsd, 0),
+    [state.deals]
+  );
 
-  const potentialProfitCash = state.deals
-    .filter((d) => d.status !== 'closed')
-    .reduce(
-      (s, d) =>
-        s +
-        d.remainingUsd *
-          (state.marketRates.cashUsdToLyd - d.effectiveBuyRate),
-      0
-    );
+  const potentialProfitCash = useMemo(
+    () =>
+      state.deals
+        .filter((d) => d.status !== 'closed')
+        .reduce(
+          (s, d) =>
+            s +
+            d.remainingUsd *
+              (state.marketRates.cashUsdToLyd - d.effectiveBuyRate),
+          0
+        ),
+    [state.deals, state.marketRates.cashUsdToLyd]
+  );
 
-  const potentialProfitCheque = state.deals
-    .filter((d) => d.status !== 'closed')
-    .reduce(
-      (s, d) =>
-        s +
-        d.remainingUsd *
-          (state.marketRates.chequeUsdToLyd - d.effectiveBuyRate),
-      0
-    );
+  const potentialProfitCheque = useMemo(
+    () =>
+      state.deals
+        .filter((d) => d.status !== 'closed')
+        .reduce(
+          (s, d) =>
+            s +
+            d.remainingUsd *
+              (state.marketRates.chequeUsdToLyd - d.effectiveBuyRate),
+          0
+        ),
+    [state.deals, state.marketRates.chequeUsdToLyd]
+  );
 
-  const filteredDeals = state.deals.filter((d) => {
-    if (statusFilter === 'active' && d.status === 'closed') return false;
-    if (statusFilter === 'closed' && d.status !== 'closed') return false;
-    if (searchQuery.trim()) {
-      const q = searchQuery.trim().toLowerCase();
-      return (
-        d.title.toLowerCase().includes(q) ||
-        d.dealNumber.toLowerCase().includes(q) ||
-        (d.counterparty && d.counterparty.toLowerCase().includes(q)) ||
-        d.sales.some(
-          (s) => s.buyerName && s.buyerName.toLowerCase().includes(q)
-        )
-      );
-    }
-    return true;
-  });
+  const filteredDeals = useMemo(
+    () =>
+      state.deals.filter((d) => {
+        if (statusFilter === 'active' && d.status === 'closed') return false;
+        if (statusFilter === 'closed' && d.status !== 'closed') return false;
+        if (searchQuery.trim()) {
+          const q = searchQuery.trim().toLowerCase();
+          return (
+            d.title.toLowerCase().includes(q) ||
+            d.dealNumber.toLowerCase().includes(q) ||
+            (d.counterparty && d.counterparty.toLowerCase().includes(q)) ||
+            d.sales.some(
+              (s) => s.buyerName && s.buyerName.toLowerCase().includes(q)
+            )
+          );
+        }
+        return true;
+      }),
+    [state.deals, statusFilter, searchQuery]
+  );
 
   // Live calculations for New Deal Modal
   const buyUsdValue = parseFinancialInput(usdBoughtStr);
@@ -449,6 +470,23 @@ export const UsdDealsScreen: React.FC = () => {
       contentContainerStyle={styles.content}
     >
       <FinancialSaveNotice error={submissionError} />
+      {exportStatusMessage ? (
+        <View
+          style={{
+            marginBottom: 12,
+            paddingVertical: 10,
+            paddingHorizontal: 14,
+            borderRadius: 12,
+            borderWidth: 1,
+            borderColor: theme.primary,
+            backgroundColor: theme.primarySoft,
+          }}
+        >
+          <Text style={{ color: theme.primary, fontSize: 13, fontWeight: '600', textAlign: 'right' }}>
+            {exportStatusMessage}
+          </Text>
+        </View>
+      ) : null}
       {/* Live Market Reference Banner: Cash Rate vs Bank Transfer Rate */}
       <View
         style={[
@@ -563,9 +601,14 @@ export const UsdDealsScreen: React.FC = () => {
             },
             styles.touchTarget,
           ]}
-          onPress={() => {
+          onPress={async () => {
             const csv = generateDealsCsv(state);
-            exportFileOrShare('سجل_صفقات_تداول_الدولار.csv', csv);
+            const ok = await exportFileOrShare('سجل_صفقات_تداول_الدولار.csv', csv);
+            if (exportTimerRef.current) clearTimeout(exportTimerRef.current);
+            setExportStatusMessage(
+              ok ? 'تم تجهيز ومشاركة سجل صفقات الدولار بنجاح.' : 'تعذر تصدير سجل الصفقات أو أُلغيت العملية.'
+            );
+            exportTimerRef.current = setTimeout(() => setExportStatusMessage(null), 4000);
           }}
         >
           <Ionicons name="download-outline" size={18} color={theme.blue} />
@@ -639,7 +682,39 @@ export const UsdDealsScreen: React.FC = () => {
       </View>
 
       {/* Deals Cards (Clean & Low-Density) */}
-      {<PagedRows items={filteredDeals} label="صفقات الدولار" disabled={saving} resetKey={JSON.stringify([statusFilter, searchQuery])}>{(deal) => {
+      {filteredDeals.length === 0 ? (
+        <View
+          style={[
+            styles.dealCard,
+            { backgroundColor: theme.card, borderColor: theme.border, alignItems: 'center', paddingVertical: 24, gap: 10 },
+          ]}
+        >
+          <Ionicons name="cash-outline" size={30} color={theme.textMuted} />
+          <Text style={[styles.kpiSub, { color: theme.textMuted, textAlign: 'center', fontSize: 13 }]}>
+            {state.deals.length === 0
+              ? 'لا توجد صفقات دولار مسجلة بعد'
+              : 'لا توجد صفقات مطابقة للبحث أو التصفية الحالية'}
+          </Text>
+          <TouchableOpacity
+            accessibilityRole="button"
+            accessibilityLabel={state.deals.length === 0 ? 'فتح أول صفقة دولار' : 'إعادة ضبط البحث والتصفية'}
+            style={[styles.newDealBtn, { flex: 0, backgroundColor: theme.primary }, styles.touchTarget]}
+            onPress={() => {
+              if (state.deals.length === 0) {
+                handleOpenNewDealModal();
+              } else {
+                setSearchQuery('');
+                setStatusFilter('all');
+              }
+            }}
+          >
+            <Text style={styles.newDealBtnText}>
+              {state.deals.length === 0 ? '+ فتح أول صفقة دولار' : 'إعادة ضبط الفلاتر'}
+            </Text>
+          </TouchableOpacity>
+        </View>
+      ) : (
+      <PagedRows items={filteredDeals} label="صفقات الدولار" disabled={saving} resetKey={JSON.stringify([statusFilter, searchQuery])}>{(deal) => {
         const buyAcc = accountMap.get(deal.sourceLydAccountId);
         const isBuyCash = deal.buyPaymentMethod === 'cash';
 
@@ -1032,7 +1107,8 @@ export const UsdDealsScreen: React.FC = () => {
             )}
           </View>
         );
-      }}</PagedRows>}
+      }}</PagedRows>
+      )}
 
       {/* Modal 0: Confirm Delete Deal */}
       <Modal
@@ -1042,7 +1118,7 @@ export const UsdDealsScreen: React.FC = () => {
         onRequestClose={() => setDealToDelete(null)}
       >
         <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={[styles.modalBackdrop, { backgroundColor: theme.overlay }]}
         >
           <View
@@ -1105,7 +1181,7 @@ export const UsdDealsScreen: React.FC = () => {
         onRequestClose={() => setNewDealModal(false)}
       >
         <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={[styles.modalBackdrop, { backgroundColor: theme.overlay }]}
         >
           <ScrollView
@@ -1751,7 +1827,7 @@ export const UsdDealsScreen: React.FC = () => {
         onRequestClose={() => setActiveDealForSale(null)}
       >
         <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={[styles.modalBackdrop, { backgroundColor: theme.overlay }]}
         >
           <ScrollView
