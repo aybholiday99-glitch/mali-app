@@ -28,6 +28,7 @@ import {
 import { canDisburseFromAccount } from '../services/financialEngine';
 import { formatMoney, getPaymentMethodLabel } from '../utils/exportHelper';
 import { CalmDropdown } from '../components/CalmDropdown';
+import { ReceiptAttachmentField, ReceiptInlineStrip } from '../components/ReceiptImageAttachment';
 import { UnifiedContactProfileModal } from '../components/UnifiedContactProfileModal';
 import { useResponsiveLayout } from '../theme/responsive';
 
@@ -48,10 +49,12 @@ export const ProceduresDebtsScreen: React.FC = () => {
     theme,
     addContact,
     addDebt,
+    updateDebt,
     addDebtInstallment,
     deleteDebtInstallment,
     deleteDebt,
     addProcedure,
+    updateProcedure,
     toggleProcedureStage,
     addProcedureStage,
     deleteProcedure,
@@ -129,9 +132,36 @@ export const ProceduresDebtsScreen: React.FC = () => {
   );
   const [newStageTitle, setNewStageTitle] = useState('');
 
+  // Private receipt attachments for debts, installments, and procedures
+  const [debtReceiptImages, setDebtReceiptImages] = useState<string[]>([]);
+  const [installmentReceiptImages, setInstallmentReceiptImages] = useState<string[]>([]);
+  const [procReceiptImages, setProcReceiptImages] = useState<string[]>([]);
+
+  // Accounting-safe Edit Debt & Edit Procedure modal state
+  const [editingDebt, setEditingDebt] = useState<DebtRecord | null>(null);
+  const [editDebtPerson, setEditDebtPerson] = useState('');
+  const [editDebtPhone, setEditDebtPhone] = useState('');
+  const [editDebtTotal, setEditDebtTotal] = useState('');
+  const [editDebtDueDate, setEditDebtDueDate] = useState('');
+  const [editDebtNotes, setEditDebtNotes] = useState('');
+  const [editDebtReceipts, setEditDebtReceipts] = useState<string[]>([]);
+
+  const [editingProc, setEditingProc] = useState<FinancialProcedure | null>(null);
+  const [editProcTitle, setEditProcTitle] = useState('');
+  const [editProcType, setEditProcType] = useState<FinancialProcedure['procedureType']>(PROCEDURE_TYPES[0]);
+  const [editProcBank, setEditProcBank] = useState('');
+  const [editProcRef, setEditProcRef] = useState('');
+  const [editProcAmt, setEditProcAmt] = useState('');
+  const [editProcCurrency, setEditProcCurrency] = useState<Currency>('LYD');
+  const [editProcDueDate, setEditProcDueDate] = useState('');
+  const [editProcNotes, setEditProcNotes] = useState('');
+  const [editProcReceipts, setEditProcReceipts] = useState<string[]>([]);
+
   const { submit, saving, error: submissionError, reject, fieldRef } = useFinancialSubmission(() => {
     setSubmissionKey(nextSubmissionKey()); setNewDebtModal(false); setActiveDebtForPay(null); setNewProcModal(false); setAddingStageProcId(null);
+    setEditingDebt(null); setEditingProc(null);
     setPersonName(''); setPhone(''); setDebtAmount(''); setDebtNotes(''); setDebtDueDate(''); setDebtError(null);
+    setDebtReceiptImages([]); setInstallmentReceiptImages([]); setProcReceiptImages([]); setEditDebtReceipts([]); setEditProcReceipts([]);
     setSelectedWalletId(state.accounts.find((a) => a.currency === 'LYD')?.id || state.accounts[0]?.id || '');
     setInstallmentAmt(''); setInstallmentNotes(''); setInstallmentAccId('');
     setInstallmentSettlementType('cash'); setNonCashReason('');
@@ -258,6 +288,7 @@ export const ProceduresDebtsScreen: React.FC = () => {
       currency: debtCurrency,
       totalAmount: amt,
       dueDate: debtDueDate.trim() || undefined,
+      receiptImages: debtReceiptImages.length > 0 ? debtReceiptImages : undefined,
       notes: debtNotes.trim() || undefined,
       affectAccountId:
         affectWallet && chosenWallet ? chosenWallet.id : undefined,
@@ -270,6 +301,7 @@ export const ProceduresDebtsScreen: React.FC = () => {
     setContactSearchQuery('');
     setDebtAmount('');
     setDebtDueDate('');
+    setDebtReceiptImages([]);
     setDebtNotes('');
     setAffectWallet(true);
     setNewDebtModal(false);
@@ -296,6 +328,7 @@ export const ProceduresDebtsScreen: React.FC = () => {
         settlementType: 'non_cash',
         isNonCash: true,
         nonCashReason: reason,
+        receiptImages: installmentReceiptImages.length > 0 ? installmentReceiptImages : undefined,
         notes: installmentNotes.trim() || undefined,
         paymentMethod: 'cash',
       }))) return;
@@ -336,6 +369,7 @@ export const ProceduresDebtsScreen: React.FC = () => {
         settlementType: 'cash',
         isNonCash: false,
         paymentMethod: installmentMethod,
+        receiptImages: installmentReceiptImages.length > 0 ? installmentReceiptImages : undefined,
         notes: installmentNotes.trim() || undefined,
       }))) return;
     }
@@ -344,6 +378,7 @@ export const ProceduresDebtsScreen: React.FC = () => {
     setActiveDebtForPay(null);
     setInstallmentAmt('');
     setInstallmentNotes('');
+    setInstallmentReceiptImages([]);
     setInstallmentAccId('');
     setInstallmentSettlementType('cash');
     setNonCashReason('');
@@ -367,6 +402,7 @@ export const ProceduresDebtsScreen: React.FC = () => {
       currency: procCurrency,
       dueDate: procDueDate.trim() || undefined,
       stages,
+      receiptImages: procReceiptImages.length > 0 ? procReceiptImages : undefined,
       notes: procNotes.trim() || undefined,
     }))) return;
 
@@ -375,7 +411,73 @@ export const ProceduresDebtsScreen: React.FC = () => {
     setProcRef('');
     setProcAmt('');
     setProcNotes('');
+    setProcReceiptImages([]);
     setNewProcModal(false);
+  };
+
+  const openEditDebtModal = (debt: DebtRecord) => {
+    setEditingDebt(debt);
+    setEditDebtPerson(debt.personName);
+    setEditDebtPhone(debt.phone || '');
+    setEditDebtTotal(String(debt.totalAmount));
+    setEditDebtDueDate(debt.dueDate || '');
+    setEditDebtNotes(debt.notes || '');
+    setEditDebtReceipts(debt.receiptImages || []);
+  };
+
+  const handleSaveEditDebt = async () => {
+    if (!editingDebt) return;
+    if (!editDebtPerson.trim()) return reject('أدخل اسم الطرف قبل الحفظ.', 'editDebtPerson');
+    const amt = parseFinancialInput(editDebtTotal);
+    if (amt === null || amt <= 0) return reject('أدخل مبلغاً إجمالياً صحيحاً أكبر من صفر.', 'editDebtTotal');
+    if (amt < editingDebt.paidAmount) {
+      return reject(`لا يمكن تقليل أصل الدين أقل من المدفوع فعلياً (${formatMoney(editingDebt.paidAmount, editingDebt.currency)}).`, 'editDebtTotal');
+    }
+    const ok = await submit(() => updateDebt({
+      debtId: editingDebt.id,
+      personName: editDebtPerson.trim(),
+      phone: editDebtPhone.trim(),
+      totalAmount: amt,
+      dueDate: editDebtDueDate.trim(),
+      notes: editDebtNotes.trim(),
+      receiptImages: editDebtReceipts,
+    }));
+    if (ok) setEditingDebt(null);
+  };
+
+  const openEditProcModal = (proc: FinancialProcedure) => {
+    setEditingProc(proc);
+    setEditProcTitle(proc.title);
+    setEditProcType(proc.procedureType);
+    setEditProcBank(proc.bankOrEntity);
+    setEditProcRef(proc.referenceNumber || '');
+    setEditProcAmt(proc.amount !== undefined ? String(proc.amount) : '');
+    setEditProcCurrency(proc.currency || 'LYD');
+    setEditProcDueDate(proc.dueDate || '');
+    setEditProcNotes(proc.notes || '');
+    setEditProcReceipts(proc.receiptImages || []);
+  };
+
+  const handleSaveEditProc = async () => {
+    if (!editingProc) return;
+    if (!editProcTitle.trim()) return reject('أدخل عنوان الإجراء قبل الحفظ.', 'editProcTitle');
+    const amt = editProcAmt.trim() ? parseFinancialInput(editProcAmt) : undefined;
+    if (amt === null || (amt !== undefined && amt < 0)) {
+      return reject('أدخل مبلغاً صحيحاً لا يقل عن صفر أو اتركه فارغاً.', 'editProcAmt');
+    }
+    const ok = await submit(() => updateProcedure({
+      procedureId: editingProc.id,
+      title: editProcTitle.trim(),
+      procedureType: editProcType,
+      bankOrEntity: editProcBank.trim() || 'مصرف / جهة مالية',
+      referenceNumber: editProcRef.trim(),
+      amount: amt,
+      currency: editProcCurrency,
+      dueDate: editProcDueDate.trim(),
+      notes: editProcNotes.trim(),
+      receiptImages: editProcReceipts,
+    }));
+    if (ok) setEditingProc(null);
   };
 
   return (
@@ -777,6 +879,16 @@ export const ProceduresDebtsScreen: React.FC = () => {
                   </View>
                 </View>
 
+                <View style={{ marginBottom: 8 }}>
+                  <ReceiptInlineStrip
+                    images={debt.receiptImages}
+                    title={`مستندات وإيصالات الدين - ${debt.personName}`}
+                    compactLabel="مستند / إيصال"
+                    accentColor={isReceivable ? theme.primary : theme.blue}
+                    onUpdateImages={(imgs) => updateDebt({ debtId: debt.id, receiptImages: imgs })}
+                  />
+                </View>
+
                 {/* Progress Bar */}
                 <View style={styles.progressSection}>
                   <View style={styles.progressHeader}>
@@ -867,6 +979,16 @@ export const ProceduresDebtsScreen: React.FC = () => {
                               )}
                               {inst.notes ? ` - ${inst.notes}` : ''}
                             </Text>
+                            {inst.receiptImages && inst.receiptImages.length > 0 && (
+                              <View style={{ marginTop: 4 }}>
+                                <ReceiptInlineStrip
+                                  images={inst.receiptImages}
+                                  title={`إيصال دفعة ${formatMoney(inst.amount, debt.currency)} - ${debt.personName}`}
+                                  compactLabel="إيصال الدفعة"
+                                  accentColor={theme.primary}
+                                />
+                              </View>
+                            )}
                           </View>
                           <TouchableOpacity
                             accessibilityRole="button"
@@ -921,6 +1043,24 @@ export const ProceduresDebtsScreen: React.FC = () => {
                       </Text>
                     </TouchableOpacity>
                   )}
+                  <TouchableOpacity
+                    accessibilityRole="button"
+                    accessibilityState={{ disabled: saving }}
+                    accessibilityLabel={`تعديل دين ${debt.personName}`}
+                    disabled={saving}
+                    style={[
+                      styles.deleteBtn,
+                      {
+                        backgroundColor: theme.primarySoft,
+                        borderColor: theme.primary,
+                      },
+                      styles.touchTarget,
+                    ]}
+                    onPress={() => openEditDebtModal(debt)}
+                  >
+                    <Ionicons name="create-outline" size={16} color={theme.primary} />
+                  </TouchableOpacity>
+
                   <TouchableOpacity accessibilityRole="button" accessibilityState={{ disabled: saving }} accessibilityLabel={`حذف دين ${debt.personName}`} disabled={saving}
                     style={[
                       styles.deleteBtn,
@@ -1119,6 +1259,16 @@ export const ProceduresDebtsScreen: React.FC = () => {
                   </Text>
                 ) : null}
 
+                <View style={{ marginBottom: 8 }}>
+                  <ReceiptInlineStrip
+                    images={proc.receiptImages}
+                    title={`مستندات الإجراء - ${proc.title}`}
+                    compactLabel="مستند الإجراء"
+                    accentColor={theme.blue}
+                    onUpdateImages={(imgs) => updateProcedure({ procedureId: proc.id, receiptImages: imgs })}
+                  />
+                </View>
+
                 {/* Stages Checklist */}
                 <View
                   style={[
@@ -1227,21 +1377,33 @@ export const ProceduresDebtsScreen: React.FC = () => {
                           + إضافة خطوة أو مرحلة جديدة
                         </Text>
                       </TouchableOpacity>
-                      <TouchableOpacity style={styles.touchTarget} accessibilityRole="button" accessibilityState={{ disabled: saving }} accessibilityLabel={`حذف إجراء ${proc.title}`} disabled={saving}
-                        onPress={() =>
-                          setDeleteTarget({
-                            kind: 'procedure',
-                            id: proc.id,
-                            label: `الإجراء المالي "${proc.title}"`,
-                          })
-                        }
-                      >
-                        <Ionicons
-                          name="trash-outline"
-                          size={16}
-                          color={theme.danger}
-                        />
-                      </TouchableOpacity>
+                      <View style={{ flexDirection: 'row-reverse', alignItems: 'center', gap: 8 }}>
+                        <TouchableOpacity
+                          style={styles.touchTarget}
+                          accessibilityRole="button"
+                          accessibilityState={{ disabled: saving }}
+                          accessibilityLabel={`تعديل إجراء ${proc.title}`}
+                          disabled={saving}
+                          onPress={() => openEditProcModal(proc)}
+                        >
+                          <Ionicons name="create-outline" size={16} color={theme.primary} />
+                        </TouchableOpacity>
+                        <TouchableOpacity style={styles.touchTarget} accessibilityRole="button" accessibilityState={{ disabled: saving }} accessibilityLabel={`حذف إجراء ${proc.title}`} disabled={saving}
+                          onPress={() =>
+                            setDeleteTarget({
+                              kind: 'procedure',
+                              id: proc.id,
+                              label: `الإجراء المالي "${proc.title}"`,
+                            })
+                          }
+                        >
+                          <Ionicons
+                            name="trash-outline"
+                            size={16}
+                            color={theme.danger}
+                          />
+                        </TouchableOpacity>
+                      </View>
                     </View>
                   )}
                 </View>
@@ -1717,6 +1879,13 @@ export const ProceduresDebtsScreen: React.FC = () => {
                 placeholderTextColor={theme.textMuted}
               />
 
+              <ReceiptAttachmentField
+                label="صور المستند / الإيصال المرفق (اختياري):"
+                images={debtReceiptImages}
+                onChange={setDebtReceiptImages}
+                accentColor={theme.primary}
+              />
+
               <View style={styles.modalActions}>
                 <TouchableOpacity accessibilityRole="button" accessibilityState={{ disabled: saving }} disabled={saving}
                   style={[
@@ -2044,6 +2213,13 @@ export const ProceduresDebtsScreen: React.FC = () => {
               placeholderTextColor={theme.textMuted}
             />
 
+            <ReceiptAttachmentField
+              label="صور إيصال السداد / التحويل (اختياري):"
+              images={installmentReceiptImages}
+              onChange={setInstallmentReceiptImages}
+              accentColor={installmentSettlementType === 'non_cash' ? '#8B5CF6' : theme.primary}
+            />
+
             <View style={styles.modalActions}>
               <TouchableOpacity accessibilityRole="button" accessibilityState={{ disabled: saving }} disabled={saving}
                 style={[
@@ -2268,6 +2444,13 @@ export const ProceduresDebtsScreen: React.FC = () => {
                 placeholderTextColor={theme.textMuted}
               />
 
+              <ReceiptAttachmentField
+                label="صور مستندات الإجراء / المصرف (اختياري):"
+                images={procReceiptImages}
+                onChange={setProcReceiptImages}
+                accentColor={theme.blue}
+              />
+
               <View style={styles.modalActions}>
                 <TouchableOpacity accessibilityRole="button" accessibilityState={{ disabled: saving }} disabled={saving}
                   style={[
@@ -2298,6 +2481,288 @@ export const ProceduresDebtsScreen: React.FC = () => {
               </View>
             </View>
           </ScrollView>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Modal 4: Accounting-Safe Debt Edit */}
+      <Modal
+        visible={Boolean(editingDebt)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setEditingDebt(null)}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={[styles.modalBackdrop, { backgroundColor: theme.overlay }]}
+        >
+          <View
+            style={[
+              styles.modalCard,
+              { backgroundColor: theme.card, borderColor: theme.border },
+            ]}
+          >
+            <ScrollView showsVerticalScrollIndicator={false}>
+              <FinancialSaveNotice error={submissionError} />
+              <Text accessibilityRole="header" style={[styles.modalTitle, { color: theme.text }]}>
+                تعديل سجل الدين / الأمانة
+              </Text>
+              {editingDebt && editingDebt.paidAmount > 0 && (
+                <View style={[styles.infoBanner, { backgroundColor: theme.primarySoft, borderColor: theme.primary }]}>
+                  <Ionicons name="shield-checkmark-outline" size={16} color={theme.primary} />
+                  <Text style={[styles.infoBannerText, { color: theme.text }]}>
+                    تم سداد {formatMoney(editingDebt.paidAmount, editingDebt.currency)} من هذا السجل؛ لا يمكن تقليل القيمة الإجمالية عن المدفوع.
+                  </Text>
+                </View>
+              )}
+
+              <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
+                الطرف المقابل (الاسم)
+              </Text>
+              <TextInput
+                accessibilityLabel="اسم الطرف المعدل"
+                ref={fieldRef('editDebtPerson')}
+                editable={!saving}
+                style={[styles.input, { backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.text }, styles.touchTarget]}
+                value={editDebtPerson}
+                onChangeText={setEditDebtPerson}
+              />
+
+              <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
+                رقم الهاتف
+              </Text>
+              <TextInput
+                accessibilityLabel="هاتف الطرف المعدل"
+                editable={!saving}
+                keyboardType="phone-pad"
+                style={[styles.input, { backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.text }, styles.touchTarget]}
+                value={editDebtPhone}
+                onChangeText={setEditDebtPhone}
+              />
+
+              <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
+                المبلغ الإجمالي ({editingDebt?.currency || 'LYD'})
+              </Text>
+              <TextInput
+                accessibilityLabel="إجمالي الدين المعدل"
+                ref={fieldRef('editDebtTotal')}
+                editable={!saving}
+                keyboardType="decimal-pad"
+                style={[styles.input, { backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.text }, styles.touchTarget]}
+                value={editDebtTotal}
+                onChangeText={setEditDebtTotal}
+              />
+
+              <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
+                تاريخ الاستحقاق
+              </Text>
+              <TextInput
+                accessibilityLabel="تاريخ الاستحقاق المعدل"
+                editable={!saving}
+                style={[styles.input, { backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.text }, styles.touchTarget]}
+                value={editDebtDueDate}
+                onChangeText={setEditDebtDueDate}
+                placeholder="YYYY-MM-DD"
+                placeholderTextColor={theme.textMuted}
+              />
+
+              <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
+                الملاحظات
+              </Text>
+              <TextInput
+                accessibilityLabel="ملاحظات الدين المعدلة"
+                editable={!saving}
+                style={[styles.input, { backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.text }, styles.touchTarget]}
+                value={editDebtNotes}
+                onChangeText={setEditDebtNotes}
+              />
+
+              <ReceiptAttachmentField
+                label="صور المستندات والإيصالات:"
+                images={editDebtReceipts}
+                onChange={setEditDebtReceipts}
+                accentColor={theme.primary}
+              />
+
+              <View style={styles.modalActions}>
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  accessibilityLabel="إلغاء تعديل الدين"
+                  accessibilityState={{ disabled: saving }}
+                  disabled={saving}
+                  style={[styles.cancelBtn, { backgroundColor: theme.cardAlt, borderColor: theme.border }, styles.touchTarget]}
+                  onPress={() => setEditingDebt(null)}
+                >
+                  <Text style={[styles.cancelBtnText, { color: theme.textSecondary }]}>إلغاء</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  accessibilityLabel="حفظ تعديل الدين"
+                  accessibilityState={{ disabled: saving }}
+                  disabled={saving}
+                  style={[styles.saveBtn, { backgroundColor: theme.primary }, styles.touchTarget]}
+                  onPress={handleSaveEditDebt}
+                >
+                  <Text style={styles.saveBtnText}>حفظ التعديل</Text>
+                </TouchableOpacity>
+              </View>
+            </ScrollView>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Modal 5: Edit Financial Procedure */}
+      <Modal
+        visible={Boolean(editingProc)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setEditingProc(null)}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={[styles.modalBackdrop, { backgroundColor: theme.overlay }]}
+        >
+          <View
+            style={[
+              styles.modalCard,
+              { backgroundColor: theme.card, borderColor: theme.border },
+            ]}
+          >
+            <ScrollView showsVerticalScrollIndicator={false}>
+              <FinancialSaveNotice error={submissionError} />
+              <Text accessibilityRole="header" style={[styles.modalTitle, { color: theme.text }]}>
+                تعديل الإجراء المالي
+              </Text>
+
+              <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
+                عنوان الإجراء
+              </Text>
+              <TextInput
+                accessibilityLabel="عنوان الإجراء المعدل"
+                ref={fieldRef('editProcTitle')}
+                editable={!saving}
+                style={[styles.input, { backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.text }, styles.touchTarget]}
+                value={editProcTitle}
+                onChangeText={setEditProcTitle}
+              />
+
+              <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
+                نوع الإجراء
+              </Text>
+              <CalmDropdown
+                label="نوع الإجراء"
+                value={editProcType}
+                options={PROCEDURE_TYPES.map((t) => ({ value: t, label: t, icon: 'briefcase-outline' }))}
+                onSelect={(v) => setEditProcType(v as FinancialProcedure['procedureType'])}
+              />
+
+              <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
+                المصرف أو الجهة المالية
+              </Text>
+              <TextInput
+                accessibilityLabel="الجهة المصرفية المعدلة"
+                editable={!saving}
+                style={[styles.input, { backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.text }, styles.touchTarget]}
+                value={editProcBank}
+                onChangeText={setEditProcBank}
+              />
+
+              <View style={styles.twoColRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>رقم المرجع</Text>
+                  <TextInput
+                    accessibilityLabel="الرقم المرجعي المعدل"
+                    editable={!saving}
+                    style={[styles.input, { backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.text }, styles.touchTarget]}
+                    value={editProcRef}
+                    onChangeText={setEditProcRef}
+                  />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>القيمة ({editProcCurrency})</Text>
+                  <TextInput
+                    accessibilityLabel="قيمة الإجراء المعدلة"
+                    ref={fieldRef('editProcAmt')}
+                    editable={!saving}
+                    keyboardType="decimal-pad"
+                    style={[styles.input, { backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.text }, styles.touchTarget]}
+                    value={editProcAmt}
+                    onChangeText={setEditProcAmt}
+                  />
+                </View>
+              </View>
+
+              <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>العملة المرتبطة</Text>
+              <View style={styles.twoColRow}>
+                {(['LYD', 'USD'] as Currency[]).map((cur) => (
+                  <TouchableOpacity
+                    key={cur}
+                    accessibilityRole="button"
+                    accessibilityLabel={`عملة ${cur}`}
+                    disabled={saving}
+                    style={[
+                      styles.choiceBtn,
+                      { backgroundColor: editProcCurrency === cur ? theme.primarySoft : theme.cardAlt, borderColor: editProcCurrency === cur ? theme.primary : theme.border },
+                    ]}
+                    onPress={() => setEditProcCurrency(cur)}
+                  >
+                    <Text style={[styles.choiceBtnText, { color: editProcCurrency === cur ? theme.primary : theme.textSecondary }]}>
+                      {cur}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+
+              <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>تاريخ المتابعة</Text>
+              <TextInput
+                accessibilityLabel="تاريخ المتابعة المعدل"
+                editable={!saving}
+                style={[styles.input, { backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.text }, styles.touchTarget]}
+                value={editProcDueDate}
+                onChangeText={setEditProcDueDate}
+                placeholder="YYYY-MM-DD"
+                placeholderTextColor={theme.textMuted}
+              />
+
+              <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>الملاحظات</Text>
+              <TextInput
+                accessibilityLabel="ملاحظات الإجراء المعدلة"
+                editable={!saving}
+                style={[styles.input, { backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.text }, styles.touchTarget]}
+                value={editProcNotes}
+                onChangeText={setEditProcNotes}
+              />
+
+              <ReceiptAttachmentField
+                label="صور مستندات الإجراء:"
+                images={editProcReceipts}
+                onChange={setEditProcReceipts}
+                accentColor={theme.blue}
+              />
+
+              <View style={styles.modalActions}>
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  accessibilityLabel="إلغاء تعديل الإجراء"
+                  accessibilityState={{ disabled: saving }}
+                  disabled={saving}
+                  style={[styles.cancelBtn, { backgroundColor: theme.cardAlt, borderColor: theme.border }, styles.touchTarget]}
+                  onPress={() => setEditingProc(null)}
+                >
+                  <Text style={[styles.cancelBtnText, { color: theme.textSecondary }]}>إلغاء</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  accessibilityLabel="حفظ تعديل الإجراء"
+                  accessibilityState={{ disabled: saving }}
+                  disabled={saving}
+                  style={[styles.saveBtn, { backgroundColor: theme.primary }, styles.touchTarget]}
+                  onPress={handleSaveEditProc}
+                >
+                  <Text style={styles.saveBtnText}>حفظ التعديل</Text>
+                </TouchableOpacity>
+              </View>
+            </ScrollView>
+          </View>
         </KeyboardAvoidingView>
       </Modal>
 

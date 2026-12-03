@@ -154,6 +154,7 @@ export interface DebtInstallment {
   nonCashReason?: string; // سبب وتفاصيل التسوية غير النقدية
   transactionId?: string;
   idempotencyKey?: string;
+  receiptImages?: string[];
   notes?: string;
 }
 
@@ -174,6 +175,7 @@ export interface DebtRecord {
   status: 'active' | 'completed';
   installments: DebtInstallment[];
   idempotencyKey?: string;
+  receiptImages?: string[];
   createdAt: string;
   updatedAt?: string;
   notes?: string;
@@ -203,6 +205,7 @@ export interface FinancialProcedure {
   status: 'pending' | 'in_progress' | 'completed' | 'cancelled';
   dueDate?: string;
   stages: ProcedureStage[];
+  receiptImages?: string[];
   notes?: string;
   createdAt: string;
 }

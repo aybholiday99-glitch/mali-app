@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { View,Text,StyleSheet,TouchableOpacity,StatusBar,Modal,TextInput } from 'react-native';
+import { View,Text,StyleSheet,TouchableOpacity,StatusBar,Modal,TextInput,ScrollView } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Link,router,usePathname } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
@@ -10,7 +10,15 @@ import { LegacyVaultMigrationModal } from '../components/LegacyVaultMigrationMod
 import { OfflineBanner } from '../components/OfflineBanner';
 import { AdminDashboardScreen } from '../screens/AdminDashboardScreen';
 import { verifyAdminRoleOnServer } from '../services/adminService';
-import { changeAccountPassword, launchSocialOAuthWindow } from '../services/authService';
+import {
+  changeAccountPassword,
+  enrollAccountTotpMfa,
+  launchSocialOAuthWindow,
+  listAccountMfaFactors,
+  unenrollAccountMfaFactor,
+  verifyAccountTotpMfa,
+  type AccountMfaStatus,
+} from '../services/authService';
 import { sanitizeSyncMessage } from '../utils/syncMessage';
 import { sectionFromPath,pathForSection,type VaultSection as TabKey } from './routes';
 import { VaultActionsProvider } from './VaultActions';
@@ -49,6 +57,38 @@ export const MaliVaultShell: React.FC<{children:React.ReactNode}> = ({children})
     () => typeof navigator !== 'undefined' && navigator.onLine === false
   );
   const cleanSyncMessage = sanitizeSyncMessage(lastSyncMessage);
+  const [mfaStatus, setMfaStatus] = useState<AccountMfaStatus | null>(null);
+  const [mfaFactorId, setMfaFactorId] = useState<string | null>(null);
+  const [mfaSecret, setMfaSecret] = useState<string | null>(null);
+  const [mfaCode, setMfaCode] = useState('');
+  const [mfaBusy, setMfaBusy] = useState(false);
+
+  const closeProfileModal = () => {
+    setProfileModalVisible(false);
+    setMfaFactorId(null);
+    setMfaSecret(null);
+    setMfaCode('');
+  };
+
+  useEffect(() => {
+    if (!profileModalVisible || !currentUser || currentUser.isLocalOnly) {
+      return;
+    }
+    let active = true;
+    void Promise.resolve()
+      .then(() => {
+        if (!active) return null;
+        setMfaBusy(true);
+        return listAccountMfaFactors(state.supabaseConfig);
+      })
+      .then((res) => {
+        if (active && res) setMfaStatus(res);
+      })
+      .finally(() => {
+        if (active) setMfaBusy(false);
+      });
+    return () => { active = false; };
+  }, [profileModalVisible, currentUser, state.supabaseConfig]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
@@ -79,8 +119,7 @@ export const MaliVaultShell: React.FC<{children:React.ReactNode}> = ({children})
         .catch(() => { if (current) setAdminAuthorizedKey(null); });
     }
     return () => { current = false; };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [adminScope]);
+  }, [adminScope, currentUser, state.supabaseConfig]);
 
   if (!currentUser) return null;
 
@@ -531,7 +570,7 @@ export const MaliVaultShell: React.FC<{children:React.ReactNode}> = ({children})
         visible={profileModalVisible}
         transparent
         animationType="fade"
-        onRequestClose={() => setProfileModalVisible(false)}
+        onRequestClose={closeProfileModal}
       >
         <View
           style={[styles.modalBackdrop, { backgroundColor: theme.overlay }]}
@@ -539,9 +578,10 @@ export const MaliVaultShell: React.FC<{children:React.ReactNode}> = ({children})
           <View
             style={[
               styles.profileCard,
-              { backgroundColor: theme.card, borderColor: theme.border },
+              { backgroundColor: theme.card, borderColor: theme.border, maxHeight: '90%' },
             ]}
           >
+            <ScrollView showsVerticalScrollIndicator={false}>
             <View style={styles.profileTopRow}>
               <View
                 style={[
@@ -764,6 +804,245 @@ export const MaliVaultShell: React.FC<{children:React.ReactNode}> = ({children})
                     </TouchableOpacity>
                   </View>
                 )}
+
+                {/* Self-Service TOTP 2FA Panel */}
+                <View
+                  style={{
+                    marginTop: 10,
+                    padding: 12,
+                    borderRadius: 12,
+                    borderWidth: 1,
+                    backgroundColor: theme.cardAlt,
+                    borderColor: mfaStatus?.currentLevel === 'aal2' ? theme.success : theme.border,
+                    gap: 8,
+                  }}
+                >
+                  <View style={{ flexDirection: 'row-reverse', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <View style={{ flexDirection: 'row-reverse', alignItems: 'center', gap: 6 }}>
+                      <Ionicons
+                        name={mfaStatus?.currentLevel === 'aal2' ? 'shield-checkmark' : 'shield-outline'}
+                        size={16}
+                        color={mfaStatus?.currentLevel === 'aal2' ? theme.success : theme.primary}
+                      />
+                      <Text style={{ color: theme.text, fontWeight: 'bold', fontSize: 13 }}>
+                        التحقق الثنائي (2FA / TOTP)
+                      </Text>
+                    </View>
+                    <Text style={{ color: mfaStatus?.currentLevel === 'aal2' ? theme.success : theme.textSecondary, fontSize: 11, fontWeight: 'bold' }}>
+                      {mfaBusy && 'جارٍ الفحص...'}
+                      {!mfaBusy && mfaStatus?.currentLevel === 'aal2' && 'مفعل (AAL2)'}
+                      {!mfaBusy && mfaStatus?.currentLevel !== 'aal2' && (mfaStatus?.verifiedTotpFactors.length ? 'مربوط (AAL1)' : 'غير مفعل')}
+                    </Text>
+                  </View>
+
+                  {mfaStatus?.verifiedTotpFactors.map((factor) => (
+                    <View
+                      key={factor.id}
+                      style={{
+                        flexDirection: 'row-reverse',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        padding: 8,
+                        borderRadius: 8,
+                        backgroundColor: theme.card,
+                        borderWidth: 1,
+                        borderColor: theme.border,
+                      }}
+                    >
+                      <Text style={{ color: theme.text, fontSize: 12, fontWeight: '600', flex: 1, textAlign: 'right' }}>
+                        {factor.friendlyName} (موثق)
+                      </Text>
+                      <TouchableOpacity
+                        accessibilityRole="button"
+                        accessibilityLabel={`تعطيل عامل التحقق ${factor.friendlyName}`}
+                        disabled={mfaBusy || profileBusy}
+                        style={{
+                          minHeight: MIN_TOUCH_TARGET,
+                          minWidth: MIN_TOUCH_TARGET,
+                          paddingHorizontal: 10,
+                          borderRadius: 8,
+                          backgroundColor: theme.dangerSoft,
+                          justifyContent: 'center',
+                          alignItems: 'center',
+                        }}
+                        onPress={async () => {
+                          setMfaBusy(true); setProfileMessage(null);
+                          try {
+                            const res = await unenrollAccountMfaFactor(factor.id, state.supabaseConfig);
+                            setProfileMessage(res.message);
+                            const refreshed = await listAccountMfaFactors(state.supabaseConfig);
+                            setMfaStatus(refreshed);
+                          } finally { setMfaBusy(false); }
+                        }}
+                      >
+                        <Text style={{ color: theme.danger, fontSize: 11, fontWeight: 'bold' }}>إلغاء الربط</Text>
+                      </TouchableOpacity>
+                    </View>
+                  ))}
+
+                  {Boolean(mfaStatus?.verifiedTotpFactors.length) && (
+                    <View style={{ gap: 6 }}>
+                      {mfaStatus?.currentLevel !== 'aal2' && (
+                        <>
+                          <TextInput
+                            accessibilityLabel="رمز التحقق الثنائي"
+                            value={mfaCode}
+                            onChangeText={setMfaCode}
+                            keyboardType="number-pad"
+                            maxLength={6}
+                            placeholder="أدخل رمز 6 أرقام لرفع الجلسة إلى AAL2"
+                            placeholderTextColor={theme.textMuted}
+                            style={{
+                              minHeight: MIN_TOUCH_TARGET,
+                              borderWidth: 1,
+                              borderColor: theme.border,
+                              borderRadius: 10,
+                              backgroundColor: theme.inputBg,
+                              color: theme.text,
+                              paddingHorizontal: 12,
+                              textAlign: 'center',
+                            }}
+                          />
+                          <TouchableOpacity
+                            accessibilityRole="button"
+                            accessibilityLabel="توثيق الجلسة بالرمز الثنائي"
+                            disabled={mfaBusy || profileBusy}
+                            style={{
+                              minHeight: MIN_TOUCH_TARGET,
+                              borderRadius: 10,
+                              backgroundColor: theme.primary,
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                            }}
+                            onPress={async () => {
+                              const primaryFactor = mfaStatus?.verifiedTotpFactors[0];
+                              if (!primaryFactor) return;
+                              setMfaBusy(true); setProfileMessage(null);
+                              try {
+                                const res = await verifyAccountTotpMfa(primaryFactor.id, mfaCode, state.supabaseConfig);
+                                setProfileMessage(res.message);
+                                if (res.ok) {
+                                  setMfaCode('');
+                                  const refreshed = await listAccountMfaFactors(state.supabaseConfig);
+                                  setMfaStatus(refreshed);
+                                }
+                              } finally { setMfaBusy(false); }
+                            }}
+                          >
+                            <Text style={{ color: '#FFFFFF', fontWeight: 'bold', fontSize: 12 }}>
+                              تأكيد الجلسة الآن (AAL2)
+                            </Text>
+                          </TouchableOpacity>
+                        </>
+                      )}
+                    </View>
+                  )}
+
+                  {!mfaStatus?.verifiedTotpFactors.length && Boolean(mfaFactorId && mfaSecret) && (
+                    <View style={{ gap: 8 }}>
+                      <Text style={{ color: theme.textSecondary, fontSize: 11, textAlign: 'right' }}>
+                        انسخ هذا المفتاح إلى تطبيق المصادقة (Google Authenticator / 1Password) ثم أدخل الرمز:
+                      </Text>
+                      <Text
+                        selectable
+                        style={{
+                          padding: 8,
+                          borderRadius: 8,
+                          backgroundColor: theme.card,
+                          color: theme.primary,
+                          fontWeight: 'bold',
+                          fontSize: 13,
+                          textAlign: 'center',
+                        }}
+                      >
+                        {mfaSecret}
+                      </Text>
+                      <TextInput
+                        accessibilityLabel="رمز التفعيل السداسي"
+                        value={mfaCode}
+                        onChangeText={setMfaCode}
+                        keyboardType="number-pad"
+                        maxLength={6}
+                        placeholder="رمز 6 أرقام"
+                        placeholderTextColor={theme.textMuted}
+                        style={{
+                          minHeight: MIN_TOUCH_TARGET,
+                          borderWidth: 1,
+                          borderColor: theme.border,
+                          borderRadius: 10,
+                          backgroundColor: theme.inputBg,
+                          color: theme.text,
+                          paddingHorizontal: 12,
+                          textAlign: 'center',
+                        }}
+                      />
+                      <TouchableOpacity
+                        accessibilityRole="button"
+                        accessibilityLabel="تأكيد تفعيل التحقق الثنائي"
+                        disabled={mfaBusy || profileBusy}
+                        style={{
+                          minHeight: MIN_TOUCH_TARGET,
+                          borderRadius: 10,
+                          backgroundColor: theme.success,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                        onPress={async () => {
+                          if (!mfaFactorId) return;
+                          setMfaBusy(true); setProfileMessage(null);
+                          try {
+                            const res = await verifyAccountTotpMfa(mfaFactorId, mfaCode, state.supabaseConfig);
+                            setProfileMessage(res.message);
+                            if (res.ok) {
+                              setMfaFactorId(null);
+                              setMfaSecret(null);
+                              setMfaCode('');
+                              const refreshed = await listAccountMfaFactors(state.supabaseConfig);
+                              setMfaStatus(refreshed);
+                            }
+                          } finally { setMfaBusy(false); }
+                        }}
+                      >
+                        <Text style={{ color: '#FFFFFF', fontWeight: 'bold', fontSize: 12 }}>
+                          تحقق وتفعيل الحماية الثنائية
+                        </Text>
+                      </TouchableOpacity>
+                    </View>
+                  )}
+
+                  {!mfaStatus?.verifiedTotpFactors.length && !(mfaFactorId && mfaSecret) && (
+                    <TouchableOpacity
+                      accessibilityRole="button"
+                      accessibilityLabel="بدء إعداد التحقق الثنائي TOTP"
+                      disabled={mfaBusy || profileBusy}
+                      style={{
+                        minHeight: MIN_TOUCH_TARGET,
+                        borderRadius: 10,
+                        backgroundColor: theme.primarySoft,
+                        borderWidth: 1,
+                        borderColor: theme.primary,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                      onPress={async () => {
+                        setMfaBusy(true); setProfileMessage(null);
+                        try {
+                          const res = await enrollAccountTotpMfa('تطبيق Mali', state.supabaseConfig);
+                          setProfileMessage(res.message);
+                          if (res.ok && res.factorId && res.secret) {
+                            setMfaFactorId(res.factorId);
+                            setMfaSecret(res.secret);
+                          }
+                        } finally { setMfaBusy(false); }
+                      }}
+                    >
+                      <Text style={{ color: theme.primary, fontWeight: 'bold', fontSize: 12 }}>
+                        تفعيل المصادقة الثنائية (TOTP)
+                      </Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
               </View>
             )}
 
@@ -778,7 +1057,7 @@ export const MaliVaultShell: React.FC<{children:React.ReactNode}> = ({children})
                     borderColor: theme.border,
                   },
                 ]}
-                onPress={() => setProfileModalVisible(false)}
+                onPress={closeProfileModal}
               >
                 <Text
                   style={[
@@ -793,7 +1072,7 @@ export const MaliVaultShell: React.FC<{children:React.ReactNode}> = ({children})
               <TouchableOpacity
                 style={[styles.logoutBtn, { backgroundColor: theme.danger }]}
                 onPress={() => {
-                  setProfileModalVisible(false);
+                  closeProfileModal();
                   void logoutUser();
                 }}
                 accessibilityRole="button"
@@ -803,6 +1082,7 @@ export const MaliVaultShell: React.FC<{children:React.ReactNode}> = ({children})
                 <Text style={styles.logoutBtnText}>تسجيل الخروج</Text>
               </TouchableOpacity>
             </View>
+            </ScrollView>
           </View>
         </View>
       </Modal>

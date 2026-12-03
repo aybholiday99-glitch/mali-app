@@ -65,8 +65,7 @@ export const AdminDashboardScreen: React.FC<AdminDashboardScreenProps> = ({
         .catch(() => { if (current) setAuthorizedScope(null); });
     }
     return () => { current = false; };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [adminScope]);
+  }, [adminScope, currentUser, state.supabaseConfig]);
   const handleRefresh = async () => {
     if (!currentUser || authorizedScope !== adminScope) return;
     setLoading(true);
@@ -127,8 +126,7 @@ export const AdminDashboardScreen: React.FC<AdminDashboardScreenProps> = ({
     return () => {
       mounted = false;
     };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authorizedScope, adminScope]);
+  }, [authorizedScope, adminScope, currentUser, state.supabaseConfig]);
 
   const handleToggleMaintenance = async () => {
     if (!currentUser || authorizedScope !== adminScope) return;

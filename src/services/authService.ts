@@ -664,6 +664,222 @@ export async function changeAccountPassword(
   }
 }
 
+export interface MfaFactorSummary {
+  id: string;
+  friendlyName: string;
+  factorType: string;
+  status: string;
+  createdAt?: string;
+}
+
+export interface AccountMfaStatus {
+  ok: boolean;
+  supported: boolean;
+  currentLevel: 'aal1' | 'aal2' | 'unknown';
+  nextLevel: 'aal1' | 'aal2' | 'unknown';
+  verifiedTotpFactors: MfaFactorSummary[];
+  unverifiedTotpFactors: MfaFactorSummary[];
+  message: string;
+}
+
+export interface MfaEnrollResult {
+  ok: boolean;
+  factorId?: string;
+  secret?: string;
+  uri?: string;
+  qrCode?: string;
+  message: string;
+}
+
+export interface MfaActionResult {
+  ok: boolean;
+  currentLevel?: 'aal1' | 'aal2' | 'unknown';
+  message: string;
+}
+
+function normalizeAalLevel(value: unknown): 'aal1' | 'aal2' | 'unknown' {
+  if (value === 'aal1' || value === 'aal2') return value;
+  return 'unknown';
+}
+
+export async function listAccountMfaFactors(
+  supabaseConfig?: Partial<SupabaseConfig>,
+  clientOverride?: SupabaseClient
+): Promise<AccountMfaStatus> {
+  try {
+    const client = clientOverride || getSharedSupabaseClient(supabaseConfig);
+    const { data: sessionData } = await client.auth.getSession();
+    if (!sessionData?.session?.user) {
+      return {
+        ok: false,
+        supported: false,
+        currentLevel: 'unknown',
+        nextLevel: 'unknown',
+        verifiedTotpFactors: [],
+        unverifiedTotpFactors: [],
+        message: 'يلزم تسجيل الدخول بحساب سحابي نشط لإدارة التحقق الثنائي.',
+      };
+    }
+    if (!client.auth.mfa?.listFactors || !client.auth.mfa?.getAuthenticatorAssuranceLevel) {
+      return {
+        ok: false,
+        supported: false,
+        currentLevel: 'unknown',
+        nextLevel: 'unknown',
+        verifiedTotpFactors: [],
+        unverifiedTotpFactors: [],
+        message: 'خادم المصادقة لا يدعم التحقق الثنائي في هذه الجلسة.',
+      };
+    }
+    const [factorsRes, aalRes] = await Promise.all([
+      client.auth.mfa.listFactors(),
+      client.auth.mfa.getAuthenticatorAssuranceLevel(),
+    ]);
+    if (factorsRes.error || aalRes.error) {
+      return {
+        ok: false,
+        supported: true,
+        currentLevel: 'unknown',
+        nextLevel: 'unknown',
+        verifiedTotpFactors: [],
+        unverifiedTotpFactors: [],
+        message: 'تعذر جلب حالة التحقق الثنائي من الخادم.',
+      };
+    }
+    const allFactors = (factorsRes.data?.all || []).map((f) => ({
+      id: f.id,
+      friendlyName: f.friendly_name || 'تطبيق المصادقة',
+      factorType: f.factor_type,
+      status: f.status,
+      createdAt: f.created_at,
+    }));
+    const totpFactors = allFactors.filter((f) => f.factorType === 'totp');
+    return {
+      ok: true,
+      supported: true,
+      currentLevel: normalizeAalLevel(aalRes.data?.currentLevel),
+      nextLevel: normalizeAalLevel(aalRes.data?.nextLevel),
+      verifiedTotpFactors: totpFactors.filter((f) => f.status === 'verified'),
+      unverifiedTotpFactors: totpFactors.filter((f) => f.status !== 'verified'),
+      message: 'تم تحميل إعدادات التحقق الثنائي.',
+    };
+  } catch {
+    return {
+      ok: false,
+      supported: false,
+      currentLevel: 'unknown',
+      nextLevel: 'unknown',
+      verifiedTotpFactors: [],
+      unverifiedTotpFactors: [],
+      message: 'تعذر الاتصال بخادم المصادقة للتحقق من عوامل الأمان.',
+    };
+  }
+}
+
+export async function enrollAccountTotpMfa(
+  friendlyName = 'تطبيق Mali',
+  supabaseConfig?: Partial<SupabaseConfig>,
+  clientOverride?: SupabaseClient
+): Promise<MfaEnrollResult> {
+  try {
+    const client = clientOverride || getSharedSupabaseClient(supabaseConfig);
+    const { data: sessionData } = await client.auth.getSession();
+    if (!sessionData?.session?.user) {
+      return { ok: false, message: 'يلزم تسجيل الدخول بحساب سحابي نشط لتفعيل التحقق الثنائي.' };
+    }
+    const cleanName = friendlyName.trim().slice(0, 60) || 'تطبيق Mali';
+    const { data, error } = await client.auth.mfa.enroll({
+      factorType: 'totp',
+      friendlyName: cleanName,
+    });
+    if (error || !data?.id || !data?.totp?.secret) {
+      return { ok: false, message: 'تعذر بدء إعداد التحقق الثنائي (TOTP) على الخادم.' };
+    }
+    return {
+      ok: true,
+      factorId: data.id,
+      secret: data.totp.secret,
+      uri: data.totp.uri,
+      qrCode: data.totp.qr_code,
+      message: 'أدخل المفتاح السري في تطبيق المصادقة ثم أدخل الرمز السداسي للتفعيل.',
+    };
+  } catch {
+    return { ok: false, message: 'تعذر الاتصال بخادم المصادقة أثناء إعداد التحقق الثنائي.' };
+  }
+}
+
+export async function verifyAccountTotpMfa(
+  factorId: string,
+  code: string,
+  supabaseConfig?: Partial<SupabaseConfig>,
+  clientOverride?: SupabaseClient
+): Promise<MfaActionResult> {
+  const cleanFactorId = factorId.trim();
+  const cleanCode = code.replace(/\s+/g, '');
+  if (!cleanFactorId) {
+    return { ok: false, message: 'معرّف عامل التحقق الثنائي مفقود.' };
+  }
+  if (!/^\d{6}$/.test(cleanCode)) {
+    return { ok: false, message: 'أدخل رمز التحقق المكوّن من 6 أرقام من تطبيق المصادقة.' };
+  }
+  try {
+    const client = clientOverride || getSharedSupabaseClient(supabaseConfig);
+    const { data: sessionData } = await client.auth.getSession();
+    if (!sessionData?.session?.user) {
+      return { ok: false, message: 'يلزم تسجيل الدخول بحساب سحابي نشط لإتمام التحقق.' };
+    }
+    const { data, error } = await client.auth.mfa.challengeAndVerify({
+      factorId: cleanFactorId,
+      code: cleanCode,
+    });
+    if (error) {
+      return { ok: false, message: 'رمز التحقق غير صحيح أو منتهي الصلاحية. حاول برمز جديد.' };
+    }
+    if (data?.user) {
+      await saveLocalSessionSummary(mapSupabaseUserToAuthUser(data.user));
+    }
+    return {
+      ok: true,
+      currentLevel: 'aal2',
+      message: 'تم التحقق وتفعيل الحماية الثنائية (AAL2) بنجاح.',
+    };
+  } catch {
+    return { ok: false, message: 'تعذر التحقق من الرمز مع الخادم. حاول مجدداً.' };
+  }
+}
+
+export async function unenrollAccountMfaFactor(
+  factorId: string,
+  supabaseConfig?: Partial<SupabaseConfig>,
+  clientOverride?: SupabaseClient
+): Promise<MfaActionResult> {
+  const cleanFactorId = factorId.trim();
+  if (!cleanFactorId) {
+    return { ok: false, message: 'معرّف عامل التحقق مفقود.' };
+  }
+  try {
+    const client = clientOverride || getSharedSupabaseClient(supabaseConfig);
+    const { data: sessionData } = await client.auth.getSession();
+    if (!sessionData?.session?.user) {
+      return { ok: false, message: 'يلزم تسجيل الدخول بحساب سحابي نشط.' };
+    }
+    const { error } = await client.auth.mfa.unenroll({ factorId: cleanFactorId });
+    if (error) {
+      return {
+        ok: false,
+        message: 'تعذر إلغاء التحقق الثنائي. تأكد من توثيق الجلسة برمز التحقق أولاً (AAL2).',
+      };
+    }
+    return {
+      ok: true,
+      currentLevel: 'aal1',
+      message: 'تم إلغاء عامل التحقق الثنائي المحدد بنجاح.',
+    };
+  } catch {
+    return { ok: false, message: 'تعذر الاتصال بخادم المصادقة لإلغاء التحقق الثنائي.' };
+  }
+}
+
 /**
  * معالجة عودة نافذة OAuth (PKCE Code أو Session) والتحقق الصارم من المصدر (Origin)
  */

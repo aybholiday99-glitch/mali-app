@@ -8,6 +8,7 @@ import type {
   DebtInstallment,
   DebtRecord,
   DebtSettlementType,
+  FinancialProcedure,
   MaliState,
   MarketRates,
   PaymentMethodType,
@@ -491,6 +492,7 @@ export function recordTransferMutation(
     amount: number;
     feeAmount?: number;
     paymentMethod: PaymentMethodType;
+    receiptImages?: string[];
     notes?: string;
     date?: string;
   }
@@ -498,6 +500,8 @@ export function recordTransferMutation(
   if (!params.fromAccountId || !params.toAccountId) return state;
   if (params.fromAccountId === params.toAccountId) return state;
   if (!validMoney(params.amount) || !validFee(params.feeAmount)) return state;
+  const receiptCheck = trySanitizeReceipts(params.receiptImages);
+  if (!receiptCheck.ok) return state;
 
   const cleanAmount = roundMoney(params.amount);
   const fee = roundMoney(params.feeAmount || 0);
@@ -531,6 +535,7 @@ export function recordTransferMutation(
     targetAccountId: params.toAccountId,
     paymentMethod: params.paymentMethod,
     feeAmount: fee,
+    receiptImages: receiptCheck.images,
     date: params.date || now,
     updatedAt: now,
     notes: params.notes,
@@ -1048,6 +1053,7 @@ export function addDebtRecordMutation(
     dueDate?: string;
     accountId?: string;
     paymentMethod?: PaymentMethodType;
+    receiptImages?: string[];
     notes?: string;
     createdAt?: string;
   }
@@ -1057,6 +1063,9 @@ export function addDebtRecordMutation(
   const cleanAmount = roundMoney(params.totalAmount);
   const cleanPerson = (params.personName || '').trim();
   if (cleanAmount <= 0 || !cleanPerson) return state;
+
+  const receiptCheck = trySanitizeReceipts(params.receiptImages);
+  if (!receiptCheck.ok) return state;
 
   if (
     params.idempotencyKey &&
@@ -1094,6 +1103,7 @@ export function addDebtRecordMutation(
     dueDate: params.dueDate,
     status: 'active',
     installments: [],
+    receiptImages: receiptCheck.images,
     createdAt: params.createdAt || now,
     updatedAt: now,
     notes: params.notes,
@@ -1118,6 +1128,7 @@ export function addDebtRecordMutation(
       paymentMethod: params.paymentMethod || 'cash',
       debtId,
       contactId: params.contactId,
+      receiptImages: receiptCheck.images,
       date: newDebt.createdAt,
       updatedAt: now,
       notes: params.notes,
@@ -1151,6 +1162,7 @@ export function settleDebtInstallmentMutation(
     settlementType?: DebtSettlementType;
     isNonCash?: boolean;
     nonCashReason?: string;
+    receiptImages?: string[];
     notes?: string;
     date?: string;
   }
@@ -1158,6 +1170,8 @@ export function settleDebtInstallmentMutation(
   const debt = state.debts.find((d) => d.id === params.debtId);
   if (!debt) return state;
   if (!validMoney(params.amount)) return state;
+  const receiptCheck = trySanitizeReceipts(params.receiptImages);
+  if (!receiptCheck.ok) return state;
 
   const reqAmount = roundMoney(params.amount);
   if (reqAmount <= 0 || debt.remainingAmount <= 0) return state;
@@ -1216,6 +1230,7 @@ export function settleDebtInstallmentMutation(
     isNonCash: isNonCash || false,
     nonCashReason,
     transactionId: txId,
+    receiptImages: receiptCheck.images,
     notes: params.notes,
   };
 
@@ -1256,6 +1271,7 @@ export function settleDebtInstallmentMutation(
     debtId: debt.id,
     installmentId: instId,
     contactId: debt.contactId,
+    receiptImages: receiptCheck.images,
     date: installment.date,
     updatedAt: now,
     notes: params.notes,
@@ -1540,6 +1556,344 @@ export function deleteTransactionMutation(state: MaliState, txId: string): MaliS
   const accounts = applyAccountDeltas(state, changes, now);
   if (!accounts) return state;
   return touchState({ ...state, accounts, debts, transactions: state.transactions.filter((t) => t.id !== txId) });
+}
+
+export const VALID_PROCEDURE_TYPES: readonly FinancialProcedure['procedureType'][] = [
+  'صك مصدق / مقاصة',
+  'تسييل / سحب مصرفي',
+  'اعتماد / حوالة خارجية',
+  'بطاقة دولية / أغراض شخصية',
+  'حجز مالي / التزام',
+  'إجراء مصرفي عام',
+];
+
+function trySanitizeReceipts(images?: string[]): { ok: true; images?: string[] } | { ok: false } {
+  if (images === undefined) return { ok: true, images: undefined };
+  try {
+    return { ok: true, images: sanitizeReceiptArray(images, true) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function isValidOptionalDate(dateStr?: string): boolean {
+  if (dateStr === undefined) return true;
+  return typeof dateStr === 'string' && dateStr.trim().length > 0 && Number.isFinite(Date.parse(dateStr));
+}
+
+function updateMetadataTx(
+  state: MaliState,
+  tx: Transaction,
+  params: {
+    title?: string;
+    paymentMethod?: PaymentMethodType;
+    contactId?: string | null;
+    receiptImages?: string[];
+    notes?: string;
+    date?: string;
+  },
+  safeReceipts: string[] | undefined,
+  now: string
+): Transaction {
+  const nextTitle = params.title !== undefined ? (params.title.trim() || tx.title) : tx.title;
+  const nextContact = params.contactId === null || params.contactId === ''
+    ? undefined
+    : (params.contactId ?? tx.contactId);
+  const nextPayment = tx.type === 'transfer' && params.paymentMethod ? params.paymentMethod : tx.paymentMethod;
+  const resolvedContact = nextContact && state.contacts.some((c) => c.id === nextContact) ? nextContact : undefined;
+  return {
+    ...tx,
+    title: nextTitle,
+    paymentMethod: nextPayment,
+    contactId: params.contactId === undefined ? tx.contactId : resolvedContact,
+    receiptImages: params.receiptImages !== undefined ? safeReceipts : tx.receiptImages,
+    notes: params.notes !== undefined ? (params.notes.trim() || undefined) : tx.notes,
+    date: params.date !== undefined ? params.date.trim() : tx.date,
+    updatedAt: now,
+  };
+}
+
+function computeTransactionEditDeltas(
+  tx: Transaction,
+  nextAccountId: string,
+  nextAmount: number
+): [string, number][] {
+  const isIncome = tx.type === 'income';
+  if (nextAccountId === tx.accountId) {
+    const delta = isIncome ? moneySum(nextAmount, -tx.amount) : moneySum(tx.amount, -nextAmount);
+    return [[tx.accountId, delta]];
+  }
+  return [
+    [tx.accountId, isIncome ? -tx.amount : tx.amount],
+    [nextAccountId, isIncome ? nextAmount : -nextAmount],
+  ];
+}
+
+/** Accounting-safe transaction edit preserving linked Deal/Debt invariants and atomic treasury balances. */
+export function updateTransactionMutation(
+  state: MaliState,
+  params: {
+    txId: string;
+    title?: string;
+    category?: string;
+    amount?: number;
+    accountId?: string;
+    paymentMethod?: PaymentMethodType;
+    contactId?: string | null;
+    receiptImages?: string[];
+    notes?: string;
+    date?: string;
+  }
+): MaliState {
+  const matches = state.transactions.filter((t) => t.id === params.txId);
+  if (matches.length !== 1) return state;
+  const tx = matches[0];
+  if (tx.debtId || tx.dealId || tx.installmentId || tx.saleId) return state;
+  if (tx.type !== 'expense' && tx.type !== 'income' && tx.type !== 'transfer' && tx.type !== 'cheque_liquidation') {
+    return state;
+  }
+  if (!isValidOptionalDate(params.date)) return state;
+  if (params.contactId && !state.contacts.some((c) => c.id === params.contactId)) return state;
+  const receiptCheck = trySanitizeReceipts(params.receiptImages);
+  if (!receiptCheck.ok) return state;
+
+  const now = new Date().toISOString();
+  if (tx.type === 'transfer' || tx.type === 'cheque_liquidation') {
+    if ((params.amount !== undefined && roundMoney(params.amount) !== tx.amount) ||
+        (params.accountId !== undefined && params.accountId !== tx.accountId)) {
+      return state;
+    }
+    const updatedTx = updateMetadataTx(state, tx, params, receiptCheck.images, now);
+    return touchState({
+      ...state,
+      transactions: state.transactions.map((t) => (t.id === tx.id ? updatedTx : t)),
+    });
+  }
+
+  const nextAmount = params.amount !== undefined ? roundMoney(params.amount) : tx.amount;
+  if (!validMoney(nextAmount) || nextAmount <= 0) return state;
+  const nextAccountId = params.accountId ?? tx.accountId;
+  const nextAcc = state.accounts.find((a) => a.id === nextAccountId);
+  if (!nextAcc || nextAcc.currency !== tx.currency) return state;
+
+  const changes = computeTransactionEditDeltas(tx, nextAccountId, nextAmount);
+  const accounts = applyAccountDeltas(state, changes, now);
+  if (!accounts) return state;
+
+  const baseTx = updateMetadataTx(state, tx, params, receiptCheck.images, now);
+  const updatedTx: Transaction = {
+    ...baseTx,
+    amount: nextAmount,
+    accountId: nextAccountId,
+    category: params.category !== undefined ? (params.category.trim() || tx.category) : tx.category,
+    paymentMethod: params.paymentMethod ?? tx.paymentMethod,
+  };
+  return touchState({
+    ...state,
+    accounts,
+    transactions: state.transactions.map((t) => (t.id === tx.id ? updatedTx : t)),
+  });
+}
+
+/** Accounting-safe USD deal metadata update keeping FX basis & sales ledger immutable. */
+export function updateUsdDealMutation(
+  state: MaliState,
+  params: {
+    dealId: string;
+    title?: string;
+    counterparty?: string;
+    counterpartyPhone?: string;
+    contactId?: string | null;
+    buyReceiptImages?: string[];
+    notes?: string;
+    buyDate?: string;
+  }
+): MaliState {
+  const matches = state.deals.filter((d) => d.id === params.dealId);
+  if (matches.length !== 1) return state;
+  const deal = matches[0];
+  if (!isValidOptionalDate(params.buyDate)) return state;
+  if (params.contactId && !state.contacts.some((c) => c.id === params.contactId)) return state;
+  const receiptCheck = trySanitizeReceipts(params.buyReceiptImages);
+  if (!receiptCheck.ok) return state;
+
+  const cleanTitle = params.title !== undefined ? params.title.trim() : deal.title;
+  if (!cleanTitle) return state;
+  const now = new Date().toISOString();
+  const nextContactId = params.contactId === undefined
+    ? deal.contactId
+    : (params.contactId || undefined);
+  const nextCounterparty = params.counterparty !== undefined
+    ? (params.counterparty.trim() || undefined)
+    : deal.counterparty;
+  const nextPhone = params.counterpartyPhone !== undefined
+    ? (params.counterpartyPhone.trim() || undefined)
+    : deal.counterpartyPhone;
+  const nextNotes = params.notes !== undefined ? (params.notes.trim() || undefined) : deal.notes;
+  const nextDate = params.buyDate !== undefined ? params.buyDate.trim() : deal.buyDate;
+
+  const updatedDeal: UsdDeal = {
+    ...deal,
+    title: cleanTitle,
+    counterparty: nextCounterparty,
+    counterpartyPhone: nextPhone,
+    contactId: nextContactId,
+    buyReceiptImages: params.buyReceiptImages !== undefined ? receiptCheck.images : deal.buyReceiptImages,
+    notes: nextNotes,
+    buyDate: nextDate,
+    updatedAt: now,
+  };
+
+  const transactions = state.transactions.map((t) => {
+    if (t.type !== 'deal_buy' || t.dealId !== deal.id) return t;
+    return {
+      ...t,
+      title: `شراء دولار — ${cleanTitle}`,
+      contactId: nextContactId,
+      receiptImages: params.buyReceiptImages !== undefined ? receiptCheck.images : t.receiptImages,
+      notes: nextNotes,
+      date: nextDate,
+      updatedAt: now,
+    };
+  });
+
+  return touchState({
+    ...state,
+    deals: state.deals.map((d) => (d.id === deal.id ? updatedDeal : d)),
+    transactions,
+  });
+}
+
+/** Accounting-safe Debt edit checking totalAmount >= paidAmount and syncing initial treasury transaction. */
+export function updateDebtMutation(
+  state: MaliState,
+  params: {
+    debtId: string;
+    personName?: string;
+    phone?: string;
+    contactId?: string | null;
+    totalAmount?: number;
+    dueDate?: string;
+    notes?: string;
+    receiptImages?: string[];
+  }
+): MaliState {
+  const matches = state.debts.filter((d) => d.id === params.debtId);
+  if (matches.length !== 1) return state;
+  const debt = matches[0];
+  if (params.contactId && !state.contacts.some((c) => c.id === params.contactId)) return state;
+  const receiptCheck = trySanitizeReceipts(params.receiptImages);
+  if (!receiptCheck.ok) return state;
+
+  const cleanPerson = params.personName !== undefined ? params.personName.trim() : debt.personName;
+  if (!cleanPerson) return state;
+  const cleanTotal = params.totalAmount !== undefined ? roundMoney(params.totalAmount) : debt.totalAmount;
+  if (!validMoney(cleanTotal) || cleanTotal <= 0 || cleanTotal < debt.paidAmount) return state;
+
+  const remainingAmount = moneySum(cleanTotal, -debt.paidAmount);
+  if (!validMoney(remainingAmount) || remainingAmount < 0) return state;
+  const now = new Date().toISOString();
+
+  let updatedAccounts = state.accounts;
+  let updatedTransactions = state.transactions;
+  if (debt.initialTransactionId) {
+    const initTx = state.transactions.find((t) => t.id === debt.initialTransactionId);
+    if (!initTx || initTx.debtId !== debt.id || initTx.accountId !== debt.accountId || initTx.currency !== debt.currency) {
+      return state;
+    }
+    if (cleanTotal !== debt.totalAmount) {
+      const diff = moneySum(cleanTotal, -debt.totalAmount);
+      const delta = debt.direction === 'receivable' ? -diff : diff;
+      const accounts = applyAccountDeltas(state, [[debt.accountId!, delta]], now);
+      if (!accounts) return state;
+      updatedAccounts = accounts;
+    }
+    const nextInitTitle = debt.direction === 'receivable'
+      ? `إقراض / دين لي عند: ${cleanPerson}`
+      : `استلام أمانة / دين عليّ لـ: ${cleanPerson}`;
+    updatedTransactions = state.transactions.map((t) => t.id === initTx.id ? {
+      ...t,
+      title: nextInitTitle,
+      amount: cleanTotal,
+      contactId: params.contactId === undefined ? t.contactId : (params.contactId || undefined),
+      receiptImages: params.receiptImages !== undefined ? receiptCheck.images : t.receiptImages,
+      notes: params.notes !== undefined ? (params.notes.trim() || undefined) : t.notes,
+      updatedAt: now,
+    } : t);
+  }
+
+  const updatedDebt: DebtRecord = {
+    ...debt,
+    personName: cleanPerson,
+    phone: params.phone !== undefined ? (params.phone.trim() || undefined) : debt.phone,
+    contactId: params.contactId === undefined ? debt.contactId : (params.contactId || undefined),
+    totalAmount: cleanTotal,
+    remainingAmount,
+    status: remainingAmount === 0 ? 'completed' : 'active',
+    dueDate: params.dueDate !== undefined ? (params.dueDate.trim() || undefined) : debt.dueDate,
+    notes: params.notes !== undefined ? (params.notes.trim() || undefined) : debt.notes,
+    receiptImages: params.receiptImages !== undefined ? receiptCheck.images : debt.receiptImages,
+    updatedAt: now,
+  };
+
+  return touchState({
+    ...state,
+    accounts: updatedAccounts,
+    debts: state.debts.map((d) => (d.id === debt.id ? updatedDebt : d)),
+    transactions: updatedTransactions,
+  });
+}
+
+/** Validated FinancialProcedure edit preserving stage progress & strict SQL enum compatibility. */
+export function updateProcedureMutation(
+  state: MaliState,
+  params: {
+    procedureId: string;
+    title?: string;
+    procedureType?: FinancialProcedure['procedureType'];
+    bankOrEntity?: string;
+    referenceNumber?: string;
+    amount?: number;
+    currency?: Currency;
+    dueDate?: string;
+    notes?: string;
+    receiptImages?: string[];
+  }
+): MaliState {
+  const matches = state.procedures.filter((p) => p.id === params.procedureId);
+  if (matches.length !== 1) return state;
+  const proc = matches[0];
+  const cleanTitle = params.title !== undefined ? params.title.trim() : proc.title;
+  if (!cleanTitle) return state;
+  if (params.procedureType !== undefined && !VALID_PROCEDURE_TYPES.includes(params.procedureType)) {
+    return state;
+  }
+  if (params.currency !== undefined && params.currency !== 'LYD' && params.currency !== 'USD') {
+    return state;
+  }
+  if (params.amount !== undefined && (!validMoney(params.amount) || roundMoney(params.amount) < 0)) {
+    return state;
+  }
+  const receiptCheck = trySanitizeReceipts(params.receiptImages);
+  if (!receiptCheck.ok) return state;
+
+  const updatedProc: FinancialProcedure = {
+    ...proc,
+    title: cleanTitle,
+    procedureType: params.procedureType ?? proc.procedureType,
+    bankOrEntity: params.bankOrEntity !== undefined ? (params.bankOrEntity.trim() || proc.bankOrEntity) : proc.bankOrEntity,
+    referenceNumber: params.referenceNumber !== undefined ? (params.referenceNumber.trim() || undefined) : proc.referenceNumber,
+    amount: params.amount !== undefined ? roundMoney(params.amount) : proc.amount,
+    currency: params.currency ?? proc.currency,
+    dueDate: params.dueDate !== undefined ? (params.dueDate.trim() || undefined) : proc.dueDate,
+    notes: params.notes !== undefined ? (params.notes.trim() || undefined) : proc.notes,
+    receiptImages: params.receiptImages !== undefined ? receiptCheck.images : proc.receiptImages,
+  };
+
+  return touchState({
+    ...state,
+    procedures: state.procedures.map((p) => (p.id === proc.id ? updatedProc : p)),
+  });
 }
 
 /**
@@ -1835,8 +2189,10 @@ function validateFinancialBackup(parsed: BackupRecord): void {
         throw new Error('حركة إنشاء الدين مفقودة أو غير متطابقة.');
       }
     }
+    sanitizeReceiptArray(debt.receiptImages, true);
     const installments = requireRecords(debt.installments, 'دفعات الدين');
     for (const installment of installments) {
+      sanitizeReceiptArray(installment.receiptImages, true);
       if (installmentIds.has(installment.id)) throw new Error('معرف دفعة مكرر.');
       installmentIds.add(installment.id);
       amount(installment, 'amount');
@@ -1896,6 +2252,12 @@ function validateFinancialBackup(parsed: BackupRecord): void {
     const discount = rates.defaultChequeDiscountPercent;
     if (typeof discount !== 'number' || !Number.isFinite(discount) || discount < 0 || discount >= 100) {
       throw new Error('نسبة خصم الصك غير صالحة.');
+    }
+  }
+  if (parsed.procedures !== undefined) {
+    const procedures = requireRecords(parsed.procedures, 'الإجراءات');
+    for (const proc of procedures) {
+      sanitizeReceiptArray(proc.receiptImages, true);
     }
   }
 }
@@ -1978,9 +2340,24 @@ export function validateAndSanitizeBackupPayload(
             totalAmount: roundMoney(Number(d.totalAmount) || 0),
             paidAmount: roundMoney(Number(d.paidAmount) || 0),
             remainingAmount: roundMoney(Number(d.remainingAmount) || 0),
-            installments: Array.isArray(d.installments) ? d.installments : [],
+            receiptImages: sanitizeReceiptArray(d.receiptImages, false),
+            installments: Array.isArray(d.installments)
+              ? d.installments.map((inst: any) => ({
+                  ...inst,
+                  receiptImages: sanitizeReceiptArray(inst?.receiptImages, false),
+                }))
+              : [],
           }))
       : [];
+
+    const sanitizedProcedures: FinancialProcedure[] = Array.isArray(parsed.procedures)
+      ? parsed.procedures
+          .filter((p: any) => p && typeof p.id === 'string')
+          .map((p: any) => ({
+            ...p,
+            receiptImages: sanitizeReceiptArray(p.receiptImages, false),
+          }))
+      : fallbackState.procedures;
 
     const restoredState: MaliState = {
       accounts: sanitizedAccounts,
@@ -1988,7 +2365,7 @@ export function validateAndSanitizeBackupPayload(
       transactions: sanitizedTransactions,
       deals: sanitizedDeals,
       debts: sanitizedDebts,
-      procedures: Array.isArray(parsed.procedures) ? parsed.procedures : fallbackState.procedures,
+      procedures: sanitizedProcedures,
       budgets: Array.isArray(parsed.budgets) ? parsed.budgets : fallbackState.budgets,
       marketRates:
         parsed.marketRates && typeof parsed.marketRates === 'object'

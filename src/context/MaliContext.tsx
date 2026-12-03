@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   Account,
@@ -69,6 +69,10 @@ import {
   touchState,
   updateAccountBalanceMutation,
   updateContactMutation,
+  updateDebtMutation,
+  updateProcedureMutation,
+  updateTransactionMutation,
+  updateUsdDealMutation,
   generateId,
   updateMarketRatesMutation,
   validateAndSanitizeBackupPayload,
@@ -165,6 +169,7 @@ export interface AddDebtInput {
   currency: Currency;
   totalAmount: number;
   dueDate?: string;
+  receiptImages?: string[];
   notes?: string;
   affectAccountId?: string;
   paymentMethod?: PaymentMethodType;
@@ -179,6 +184,7 @@ export interface AddDebtInstallmentInput {
   settlementType?: DebtSettlementType;
   isNonCash?: boolean;
   nonCashReason?: string;
+  receiptImages?: string[];
   notes?: string;
   idempotencyKey?: string;
 }
@@ -192,7 +198,56 @@ export interface AddProcedureInput {
   currency?: Currency;
   dueDate?: string;
   stages: string[];
+  receiptImages?: string[];
   notes?: string;
+}
+
+export interface UpdateTransactionInput {
+  txId: string;
+  title?: string;
+  category?: string;
+  amount?: number;
+  accountId?: string;
+  paymentMethod?: PaymentMethodType;
+  contactId?: string | null;
+  receiptImages?: string[];
+  notes?: string;
+  date?: string;
+}
+
+export interface UpdateUsdDealInput {
+  dealId: string;
+  title?: string;
+  counterparty?: string;
+  counterpartyPhone?: string;
+  contactId?: string | null;
+  buyReceiptImages?: string[];
+  notes?: string;
+  buyDate?: string;
+}
+
+export interface UpdateDebtInput {
+  debtId: string;
+  personName?: string;
+  phone?: string;
+  contactId?: string | null;
+  totalAmount?: number;
+  dueDate?: string;
+  notes?: string;
+  receiptImages?: string[];
+}
+
+export interface UpdateProcedureInput {
+  procedureId: string;
+  title?: string;
+  procedureType?: FinancialProcedure['procedureType'];
+  bankOrEntity?: string;
+  referenceNumber?: string;
+  amount?: number;
+  currency?: Currency;
+  dueDate?: string;
+  notes?: string;
+  receiptImages?: string[];
 }
 
 export interface AddContactInput {
@@ -228,18 +283,22 @@ interface MaliContextValue {
   deleteAccount: (accountId: string) => Promise<boolean>;
   liquidateChequeToCash: (input: ChequeLiquidationInput) => Promise<boolean>;
   createUsdDeal: (input: CreateDealInput) => Promise<boolean>;
+  updateUsdDeal: (input: UpdateUsdDealInput) => Promise<boolean>;
   recordDealSale: (input: RecordDealSaleInput) => Promise<boolean>;
   updateDealBuyReceipts: (dealId: string, images: string[]) => Promise<boolean>;
   updateDealSaleReceipts: (dealId: string, saleId: string, images: string[]) => Promise<boolean>;
   deleteUsdDeal: (dealId: string, reverseBalances?: boolean) => Promise<boolean>;
   addTransaction: (input: AddTransactionInput) => Promise<boolean>;
+  updateTransaction: (input: UpdateTransactionInput) => Promise<boolean>;
   deleteTransaction: (txId: string) => Promise<boolean>;
   updateCategoryBudget: (category: string, monthlyLimitLyd: number) => Promise<boolean>;
   addDebt: (input: AddDebtInput) => Promise<boolean>;
+  updateDebt: (input: UpdateDebtInput) => Promise<boolean>;
   addDebtInstallment: (input: AddDebtInstallmentInput) => Promise<boolean>;
   deleteDebtInstallment: (debtId: string, installmentId: string) => Promise<boolean>;
   deleteDebt: (debtId: string) => Promise<boolean>;
   addProcedure: (input: AddProcedureInput) => Promise<boolean>;
+  updateProcedure: (input: UpdateProcedureInput) => Promise<boolean>;
   toggleProcedureStage: (procedureId: string, stageId: string) => Promise<boolean>;
   addProcedureStage: (procedureId: string, stageTitle: string) => Promise<boolean>;
   deleteProcedure: (procedureId: string) => Promise<boolean>;
@@ -336,6 +395,10 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
   const syncWorker = useRef<ReturnType<typeof createDurableSyncWorker<MaliState>> | null>(null);
   const conflictRequest = useRef<AbortController | null>(null);
   const applyState = (next: MaliState) => { durableStateRef.current = next; stateRef.current = next; setState(next); };
+  const sessionActionsRef = useRef<{ loginUser: (user: AuthUser) => void; invalidateLocalSession: () => void }>({
+    loginUser: () => {},
+    invalidateLocalSession: () => {},
+  });
 
   const saveCache = (next: MaliState, ownerId?: string | null, retained?: SyncOutbox<MaliState> | null) => {
     if (CENTRAL_SERVER_ONLY) return Promise.reject(new Error('التخزين المالي على جهاز العميل محظور في الوضع المركزي.'));
@@ -429,7 +492,7 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
         const savedUser = callbackUser || await getPersistedSessionUser(INITIAL_MALI_STATE.supabaseConfig);
         if (!mounted || !activeScope.isCurrent(boot)) return;
         if (savedTheme === 'dark') setIsDarkMode(true);
-        if (savedUser) loginUser(savedUser);
+        if (savedUser) sessionActionsRef.current.loginUser(savedUser);
       } catch {
         if (mounted && activeScope.isCurrent(boot)) setLastSyncMessage('تعذر قراءة البيانات المحفوظة.');
       } finally {
@@ -437,7 +500,6 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
       }
     })();
     return () => { mounted = false; mountedProvider.current = false; activeScope.begin(null); conflictRequest.current?.abort(); syncWorker.current?.dispose(); };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const toggleTheme = useCallback(() => {
@@ -521,6 +583,10 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
       let mutation: MaliState;
       try {
         const candidate = updater(prev);
+        if (candidate === prev) {
+          setLastSyncMessage('لم يتم تسجيل العملية. راجع الحساب والعملة والرصيد والمبلغ ثم حاول مجدداً.');
+          return false;
+        }
         mutation = appendFinancialAudit(prev, candidate, {
           ownerId: userRef.current?.id || 'anonymous', action: metadata?.action || 'financial_update',
           reason: metadata?.reason || 'عملية مالية معتمدة من هذا الجهاز.', operationId: metadata?.operationId || financialOperationId(prev, candidate),
@@ -528,7 +594,7 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
       } catch {
         setLastSyncMessage('تعذر حفظ دليل العملية المالي. لم يتم تغيير الخزنة.'); return false;
       }
-      if (mutation === prev || JSON.stringify(mutation) === JSON.stringify(prev)) {
+      if (mutation === prev || (!mutation.financialAudit?.length && JSON.stringify(mutation) === JSON.stringify(prev))) {
         setLastSyncMessage('لم يتم تسجيل العملية. راجع الحساب والعملة والرصيد والمبلغ ثم حاول مجدداً.'); return false;
       }
       const user = userRef.current, revision = localRevision.current + 1;
@@ -860,6 +926,32 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
     return persistState((prev) => deleteUsdDealMutation(prev, dealId),{action:'deal_reversal',reason:'عكس صفقة الدولار '+dealId}, 'deal:delete:' + dealId);
   };
 
+  const updateUsdDeal = (input: UpdateUsdDealInput) => {
+    const snapshot = captureFinancialInput(input); if (!snapshot) return Promise.resolve(false);
+    input = snapshot.value;
+    return persistState((prev) => {
+      let updatedContacts = prev.contacts;
+      let resolvedContactId = input.contactId;
+      if (input.contactId || (input.counterparty && input.counterparty.trim())) {
+        const res = ensureContactInList(
+          prev.contacts,
+          input.contactId || undefined,
+          input.counterparty,
+          input.counterpartyPhone,
+          'تاجر عملة'
+        );
+        updatedContacts = res.updatedContacts;
+        resolvedContactId = res.resolvedId ?? null;
+      }
+      const prepared = updatedContacts === prev.contacts ? prev : { ...prev, contacts: updatedContacts };
+      const candidate = updateUsdDealMutation(prepared, {
+        ...input,
+        contactId: resolvedContactId,
+      });
+      return candidate === prepared ? prev : candidate;
+    }, { action: 'deal_update', reason: 'تحديث بيانات صفقة الدولار ' + input.dealId }, 'deal:update:' + snapshot.fingerprint);
+  };
+
   const addTransaction = (input: AddTransactionInput) => {
     const snapshot = captureFinancialInput(input); if (!snapshot) return Promise.resolve(false);
     input = snapshot.value;
@@ -874,6 +966,7 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
           amount: input.amount,
           feeAmount: input.feeAmount,
           paymentMethod: input.paymentMethod,
+          receiptImages: input.receiptImages,
           notes: input.notes,
           date: input.date || todayStr(),
         });
@@ -902,6 +995,16 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
         date: input.date || todayStr(),
       });
     }, undefined, 'transaction:add:' + snapshot.fingerprint);
+  };
+
+  const updateTransaction = (input: UpdateTransactionInput) => {
+    const snapshot = captureFinancialInput(input); if (!snapshot) return Promise.resolve(false);
+    input = snapshot.value;
+    return persistState(
+      (prev) => updateTransactionMutation(prev, input),
+      { action: 'transaction_update', reason: 'تعديل الحركة المالية ' + input.txId },
+      'transaction:update:' + snapshot.fingerprint
+    );
   };
 
   const deleteTransaction = (txId: string) => {
@@ -961,12 +1064,39 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
           dueDate: input.dueDate,
           accountId: input.affectAccountId,
           paymentMethod: input.paymentMethod,
+          receiptImages: input.receiptImages,
           notes: input.notes,
           createdAt: todayStr(),
         }
       );
       return candidate === prepared ? prev : candidate;
     }, undefined, 'debt:add:' + snapshot.fingerprint);
+  };
+
+  const updateDebt = (input: UpdateDebtInput) => {
+    const snapshot = captureFinancialInput(input); if (!snapshot) return Promise.resolve(false);
+    input = snapshot.value;
+    return persistState((prev) => {
+      let updatedContacts = prev.contacts;
+      let resolvedContactId = input.contactId;
+      if (input.contactId || (input.personName && input.personName.trim())) {
+        const res = ensureContactInList(
+          prev.contacts,
+          input.contactId || undefined,
+          input.personName,
+          input.phone,
+          'شريك تجاري'
+        );
+        updatedContacts = res.updatedContacts;
+        resolvedContactId = res.resolvedId ?? null;
+      }
+      const prepared = updatedContacts === prev.contacts ? prev : { ...prev, contacts: updatedContacts };
+      const candidate = updateDebtMutation(prepared, {
+        ...input,
+        contactId: resolvedContactId,
+      });
+      return candidate === prepared ? prev : candidate;
+    }, { action: 'debt_update', reason: 'تعديل سجل الدين ' + input.debtId }, 'debt:update:' + snapshot.fingerprint);
   };
 
   const addDebtInstallment = (input: AddDebtInstallmentInput) => {
@@ -982,6 +1112,7 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
         settlementType: input.settlementType,
         isNonCash: input.isNonCash,
         nonCashReason: input.nonCashReason,
+        receiptImages: input.receiptImages,
         notes: input.notes,
         date: todayStr(),
       });
@@ -1019,6 +1150,7 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
       status: 'in_progress',
       dueDate: input.dueDate,
       createdAt: todayStr(),
+      receiptImages: input.receiptImages,
       notes: input.notes,
       stages:
         input.stages.length > 0
@@ -1052,6 +1184,16 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
       procedures: [newProc, ...prev.procedures],
     };
     }, undefined, 'procedure:add:' + snapshot.fingerprint);
+  };
+
+  const updateProcedure = (input: UpdateProcedureInput) => {
+    const snapshot = captureFinancialInput(input); if (!snapshot) return Promise.resolve(false);
+    input = snapshot.value;
+    return persistState(
+      (prev) => updateProcedureMutation(prev, input),
+      { action: 'procedure_update', reason: 'تعديل الإجراء المصرفي ' + input.procedureId },
+      'procedure:update:' + snapshot.fingerprint
+    );
   };
 
   const toggleProcedureStage = (procedureId: string, stageId: string) => {
@@ -1641,13 +1783,188 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
     }
   };
 
+  const actionHandlersRef = useRef({
+    loginUser,
+    logoutUser,
+    retryPendingMutation,
+    updateMarketRates,
+    addContact,
+    updateContact,
+    deleteContact,
+    addAccount,
+    updateAccountBalance,
+    deleteAccount,
+    liquidateChequeToCash,
+    createUsdDeal,
+    updateUsdDeal,
+    recordDealSale,
+    updateDealBuyReceipts,
+    updateDealSaleReceipts,
+    deleteUsdDeal,
+    addTransaction,
+    updateTransaction,
+    deleteTransaction,
+    updateCategoryBudget,
+    addDebt,
+    updateDebt,
+    addDebtInstallment,
+    deleteDebtInstallment,
+    deleteDebt,
+    addProcedure,
+    updateProcedure,
+    toggleProcedureStage,
+    addProcedureStage,
+    deleteProcedure,
+    updateSupabaseConfig,
+    syncToCloud,
+    pullFromCloud,
+    importStateJson,
+    inspectCloudConflict,
+    resolveCloudConflict,
+    performLegacyVaultMigration,
+    cancelLegacyVaultMigration,
+  });
+
+  useLayoutEffect(() => {
+    sessionActionsRef.current = { loginUser, invalidateLocalSession };
+    actionHandlersRef.current = {
+      loginUser,
+      logoutUser,
+      retryPendingMutation,
+      updateMarketRates,
+      addContact,
+      updateContact,
+      deleteContact,
+      addAccount,
+      updateAccountBalance,
+      deleteAccount,
+      liquidateChequeToCash,
+      createUsdDeal,
+      updateUsdDeal,
+      recordDealSale,
+      updateDealBuyReceipts,
+      updateDealSaleReceipts,
+      deleteUsdDeal,
+      addTransaction,
+      updateTransaction,
+      deleteTransaction,
+      updateCategoryBudget,
+      addDebt,
+      updateDebt,
+      addDebtInstallment,
+      deleteDebtInstallment,
+      deleteDebt,
+      addProcedure,
+      updateProcedure,
+      toggleProcedureStage,
+      addProcedureStage,
+      deleteProcedure,
+      updateSupabaseConfig,
+      syncToCloud,
+      pullFromCloud,
+      importStateJson,
+      inspectCloudConflict,
+      resolveCloudConflict,
+      performLegacyVaultMigration,
+      cancelLegacyVaultMigration,
+    };
+  });
+
+  const boundActions = useMemo(() => ({
+    loginUser: (user: AuthUser) => actionHandlersRef.current.loginUser(user),
+    logoutUser: () => actionHandlersRef.current.logoutUser(),
+    retryPendingMutation: () =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.retryPendingMutation() : Promise.resolve(false),
+    updateMarketRates: (rates: Partial<MarketRates>) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.updateMarketRates(rates) : Promise.resolve(false),
+    addContact: (input: AddContactInput) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.addContact(input) : Promise.resolve(null),
+    updateContact: (contactId: string, partial: Partial<ContactPerson>) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.updateContact(contactId, partial) : Promise.resolve(false),
+    deleteContact: (contactId: string) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.deleteContact(contactId) : Promise.resolve(false),
+    addAccount: (acc: Omit<Account, 'id' | 'updatedAt'>) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.addAccount(acc) : Promise.resolve(false),
+    updateAccountBalance: (accountId: string, newBalance: number) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.updateAccountBalance(accountId, newBalance) : Promise.resolve(false),
+    deleteAccount: (accountId: string) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.deleteAccount(accountId) : Promise.resolve(false),
+    liquidateChequeToCash: (input: ChequeLiquidationInput) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.liquidateChequeToCash(input) : Promise.resolve(false),
+    createUsdDeal: (input: CreateDealInput) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.createUsdDeal(input) : Promise.resolve(false),
+    updateUsdDeal: (input: UpdateUsdDealInput) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.updateUsdDeal(input) : Promise.resolve(false),
+    recordDealSale: (input: RecordDealSaleInput) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.recordDealSale(input) : Promise.resolve(false),
+    updateDealBuyReceipts: (dealId: string, images: string[]) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.updateDealBuyReceipts(dealId, images) : Promise.resolve(false),
+    updateDealSaleReceipts: (dealId: string, saleId: string, images: string[]) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.updateDealSaleReceipts(dealId, saleId, images) : Promise.resolve(false),
+    deleteUsdDeal: (dealId: string) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.deleteUsdDeal(dealId) : Promise.resolve(false),
+    addTransaction: (input: AddTransactionInput) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.addTransaction(input) : Promise.resolve(false),
+    updateTransaction: (input: UpdateTransactionInput) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.updateTransaction(input) : Promise.resolve(false),
+    deleteTransaction: (txId: string) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.deleteTransaction(txId) : Promise.resolve(false),
+    updateCategoryBudget: (category: string, monthlyLimitLyd: number) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.updateCategoryBudget(category, monthlyLimitLyd) : Promise.resolve(false),
+    addDebt: (input: AddDebtInput) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.addDebt(input) : Promise.resolve(false),
+    updateDebt: (input: UpdateDebtInput) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.updateDebt(input) : Promise.resolve(false),
+    addDebtInstallment: (input: AddDebtInstallmentInput) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.addDebtInstallment(input) : Promise.resolve(false),
+    deleteDebtInstallment: (debtId: string, installmentId: string) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.deleteDebtInstallment(debtId, installmentId) : Promise.resolve(false),
+    deleteDebt: (debtId: string) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.deleteDebt(debtId) : Promise.resolve(false),
+    addProcedure: (input: AddProcedureInput) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.addProcedure(input) : Promise.resolve(false),
+    updateProcedure: (input: UpdateProcedureInput) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.updateProcedure(input) : Promise.resolve(false),
+    toggleProcedureStage: (procedureId: string, stageId: string) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.toggleProcedureStage(procedureId, stageId) : Promise.resolve(false),
+    addProcedureStage: (procedureId: string, stageTitle: string) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.addProcedureStage(procedureId, stageTitle) : Promise.resolve(false),
+    deleteProcedure: (procedureId: string) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.deleteProcedure(procedureId) : Promise.resolve(false),
+    updateSupabaseConfig: (cfg: Partial<SupabaseConfig>) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.updateSupabaseConfig(cfg) : Promise.resolve(false),
+    syncToCloud: (overrideCfg?: SupabaseConfig) =>
+      scope.current.isCurrent(mutationSession)
+        ? actionHandlersRef.current.syncToCloud(overrideCfg)
+        : Promise.resolve({ ok: false, success: false, failureKind: 'session' as const, message: 'تغيرت جلسة المستخدم.' }),
+    pullFromCloud: (overrideCfg?: SupabaseConfig) =>
+      scope.current.isCurrent(mutationSession)
+        ? actionHandlersRef.current.pullFromCloud(overrideCfg)
+        : Promise.resolve({ ok: false, success: false, failureKind: 'session' as const, message: 'تغيرت جلسة المستخدم.' }),
+    importStateJson: (jsonStr: string) =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.importStateJson(jsonStr) : Promise.resolve(false),
+    inspectCloudConflict: () =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.inspectCloudConflict() : null,
+    resolveCloudConflict: (review: Readonly<ConflictReviewToken>, choice: ConflictChoice, reason: string) =>
+      scope.current.isCurrent(mutationSession)
+        ? actionHandlersRef.current.resolveCloudConflict(review, choice, reason)
+        : Promise.resolve({
+            ok: false,
+            success: false,
+            conflictDetected: true,
+            message: 'تغيرت الجلسة أو النسخة المحلية. أعد مراجعة النسختين قبل القرار.',
+          }),
+    performLegacyVaultMigration: () =>
+      scope.current.isCurrent(mutationSession) ? actionHandlersRef.current.performLegacyVaultMigration() : Promise.resolve(false),
+    cancelLegacyVaultMigration: () => actionHandlersRef.current.cancelLegacyVaultMigration(),
+  }), [mutationSession]);
+
   useEffect(() => subscribeToAuthIdentity((user) => {
     if (!user) {
-      if (userRef.current && !userRef.current.isLocalOnly) invalidateLocalSession();
+      if (userRef.current && !userRef.current.isLocalOnly) sessionActionsRef.current.invalidateLocalSession();
     } else if (!pendingLogoutConfig.current && userRef.current?.id !== user.id) {
-      loginUser(user);
+      sessionActionsRef.current.loginUser(user);
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, INITIAL_MALI_STATE.supabaseConfig), []);
 
   const emergencyActive = isEmergencyMaintenance || getEmergencyMaintenanceState().active;
@@ -1658,54 +1975,19 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
     isDarkMode,
     toggleTheme,
     currentUser,
-    loginUser,
-    logoutUser,
     isLoading,
     isSyncing,
     lastSyncMessage,
     cloudSyncStatus,
     mutationStatus,
     mutationSessionGeneration: mutationSession.generation,
-    retryPendingMutation,
     authCleanupPending,
-    updateMarketRates,
-    addContact,
-    updateContact,
-    deleteContact,
-    addAccount,
-    updateAccountBalance,
-    deleteAccount,
-    liquidateChequeToCash,
-    createUsdDeal,
-    recordDealSale,
-    updateDealBuyReceipts,
-    updateDealSaleReceipts,
-    deleteUsdDeal,
-    addTransaction,
-    deleteTransaction,
-    updateCategoryBudget,
-    addDebt,
-    addDebtInstallment,
-    deleteDebtInstallment,
-    deleteDebt,
-    addProcedure,
-    toggleProcedureStage,
-    addProcedureStage,
-    deleteProcedure,
-    updateSupabaseConfig,
-    syncToCloud,
-    pullFromCloud,
-    importStateJson,
-    inspectCloudConflict,
-    resolveCloudConflict,
     legacyVaultPendingMigration,
     isMigratingLegacy,
     migrationStepStatus,
     migrationError,
-    performLegacyVaultMigration,
-    cancelLegacyVaultMigration,
     isEmergencyMaintenance: emergencyActive,
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+    ...boundActions,
   }), [
     state,
     theme,
@@ -1724,6 +2006,7 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
     migrationStepStatus,
     migrationError,
     emergencyActive,
+    boundActions,
   ]);
 
   return (

@@ -39,6 +39,7 @@ export const UsdDealsScreen: React.FC = () => {
     state,
     theme,
     createUsdDeal,
+    updateUsdDeal,
     recordDealSale,
     updateDealBuyReceipts,
     updateDealSaleReceipts,
@@ -131,11 +132,16 @@ export const UsdDealsScreen: React.FC = () => {
   const [saleNotes, setSaleNotes] = useState('');
   const [saleReceiptImages, setSaleReceiptImages] = useState<string[]>([]);
 
-  // Deal Delete Confirmation Modal
+  // Deal Delete & Edit Modals
   const [dealToDelete, setDealToDelete] = useState<UsdDeal | null>(null);
+  const [editingDeal, setEditingDeal] = useState<UsdDeal | null>(null);
+  const [editDealTitle, setEditDealTitle] = useState('');
+  const [editDealCounterparty, setEditDealCounterparty] = useState('');
+  const [editDealPhone, setEditDealPhone] = useState('');
+  const [editDealNotes, setEditDealNotes] = useState('');
 
   const { submit, saving, error: submissionError, reject, fieldRef } = useFinancialSubmission(() => {
-    setSubmissionKey(nextSubmissionKey()); setNewDealModal(false); setActiveDealForSale(null); setDealToDelete(null);
+    setSubmissionKey(nextSubmissionKey()); setNewDealModal(false); setActiveDealForSale(null); setDealToDelete(null); setEditingDeal(null);
     setDealTitle(''); setCounterparty(''); setCounterpartyPhone(''); setDealNotes(''); setBuyReceiptImages([]); setImmSellReceiptImages([]);
     setSellerContactId(undefined); setImmBuyerContactId(undefined); setBuyerContactId(undefined); setImmBuyerName(''); setImmBuyerPhone('');
     setBuyerName(''); setBuyerPhone(''); setSaleNotes(''); setSaleReceiptImages([]); setSourceLydId(''); setTargetUsdId('');
@@ -144,6 +150,29 @@ export const UsdDealsScreen: React.FC = () => {
     setImmSellUsdStr(''); setImmSellRateStr(String(state.marketRates.chequeUsdToLyd)); setImmSellCommStr('0'); setIncludeImmediateSell(false);
     setSaleUsdStr(''); setSaleRateStr(''); setSaleCommStr('0');
   });
+
+  const openEditDealModal = (deal: UsdDeal) => {
+    setEditingDeal(deal);
+    setEditDealTitle(deal.title);
+    setEditDealCounterparty(deal.counterparty || '');
+    setEditDealPhone(deal.counterpartyPhone || '');
+    setEditDealNotes(deal.notes || '');
+  };
+
+  const handleSaveEditDeal = async () => {
+    if (!editingDeal) return;
+    if (!editDealTitle.trim()) {
+      return reject('أدخل عنوان الصفقة قبل الحفظ.', 'editDealTitle');
+    }
+    const ok = await submit(() => updateUsdDeal({
+      dealId: editingDeal.id,
+      title: editDealTitle.trim(),
+      counterparty: editDealCounterparty.trim(),
+      counterpartyPhone: editDealPhone.trim(),
+      notes: editDealNotes.trim(),
+    }));
+    if (ok) setEditingDeal(null);
+  };
 
   // KPIs
   const totalRealizedProfit = useMemo(
@@ -856,6 +885,30 @@ export const UsdDealsScreen: React.FC = () => {
                   </Text>
                 </View>
 
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: saving }}
+                  accessibilityLabel={`تعديل بيانات صفقة ${deal.title}`}
+                  disabled={saving}
+                  style={[
+                    styles.deleteDealSmallBtn,
+                    {
+                      backgroundColor: theme.primarySoft,
+                      borderColor: theme.primary,
+                      paddingHorizontal: 8,
+                      paddingVertical: 8,
+                    },
+                    styles.touchTarget,
+                  ]}
+                  onPress={() => openEditDealModal(deal)}
+                >
+                  <Ionicons
+                    name="create-outline"
+                    size={15}
+                    color={theme.primary}
+                  />
+                </TouchableOpacity>
+
                 <TouchableOpacity accessibilityRole="button" accessibilityState={{ disabled: saving }} accessibilityLabel={`حذف صفقة ${deal.title}`} disabled={saving}
                   style={[
                     styles.deleteDealSmallBtn,
@@ -1166,6 +1219,136 @@ export const UsdDealsScreen: React.FC = () => {
                   <Text style={styles.saveBtnText}>
                     نعم، حذف الصفقة واسترجاع الأرصدة
                   </Text>
+                </TouchableOpacity>
+              </View>
+            </ScrollView>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Modal 0.5: Accounting-Safe Deal Metadata Edit */}
+      <Modal
+        visible={Boolean(editingDeal)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setEditingDeal(null)}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={[styles.modalBackdrop, { backgroundColor: theme.overlay }]}
+        >
+          <View
+            style={[
+              styles.modalCard,
+              {
+                backgroundColor: theme.card,
+                borderColor: theme.border,
+                maxWidth: 480,
+                maxHeight: '90%',
+              },
+            ]}
+          >
+            <ScrollView showsVerticalScrollIndicator={false}>
+              <FinancialSaveNotice error={submissionError} />
+              <Text accessibilityRole="header" style={[styles.modalTitle, { color: theme.text }]}>
+                تعديل بيانات الصفقة {editingDeal?.dealNumber}
+              </Text>
+              <Text style={[styles.modalSub, { color: theme.textSecondary }]}>
+                أسعار الشراء والمبيعات محمية من التعديل العشوائي للحفاظ على دقة متوسط التكلفة والأرباح المحققة.
+              </Text>
+
+              <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
+                عنوان / وصف الصفقة
+              </Text>
+              <TextInput
+                accessibilityLabel="عنوان الصفقة المعدل"
+                ref={fieldRef('editDealTitle')}
+                editable={!saving}
+                style={[
+                  styles.input,
+                  { backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.text },
+                  styles.touchTarget,
+                ]}
+                value={editDealTitle}
+                onChangeText={setEditDealTitle}
+              />
+
+              <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
+                اسم البائع / الجهة
+              </Text>
+              <TextInput
+                accessibilityLabel="اسم البائع المعدل"
+                editable={!saving}
+                style={[
+                  styles.input,
+                  { backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.text },
+                  styles.touchTarget,
+                ]}
+                value={editDealCounterparty}
+                onChangeText={setEditDealCounterparty}
+                placeholder="اختياري..."
+                placeholderTextColor={theme.textMuted}
+              />
+
+              <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
+                رقم هاتف البائع
+              </Text>
+              <TextInput
+                accessibilityLabel="هاتف البائع المعدل"
+                editable={!saving}
+                keyboardType="phone-pad"
+                style={[
+                  styles.input,
+                  { backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.text },
+                  styles.touchTarget,
+                ]}
+                value={editDealPhone}
+                onChangeText={setEditDealPhone}
+                placeholder="اختياري..."
+                placeholderTextColor={theme.textMuted}
+              />
+
+              <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
+                ملاحظات الصفقة
+              </Text>
+              <TextInput
+                accessibilityLabel="ملاحظات الصفقة المعدلة"
+                editable={!saving}
+                style={[
+                  styles.input,
+                  { backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.text },
+                  styles.touchTarget,
+                ]}
+                value={editDealNotes}
+                onChangeText={setEditDealNotes}
+                placeholder="اختياري..."
+                placeholderTextColor={theme.textMuted}
+              />
+
+              <View style={styles.modalActions}>
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  accessibilityLabel="إلغاء تعديل الصفقة"
+                  accessibilityState={{ disabled: saving }}
+                  disabled={saving}
+                  style={[
+                    styles.cancelBtn,
+                    { backgroundColor: theme.cardAlt, borderColor: theme.border },
+                    styles.touchTarget,
+                  ]}
+                  onPress={() => setEditingDeal(null)}
+                >
+                  <Text style={[styles.cancelBtnText, { color: theme.textSecondary }]}>إلغاء</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  accessibilityLabel="حفظ تعديل الصفقة"
+                  accessibilityState={{ disabled: saving }}
+                  disabled={saving}
+                  style={[styles.saveBtn, { backgroundColor: theme.primary }, styles.touchTarget]}
+                  onPress={handleSaveEditDeal}
+                >
+                  <Text style={styles.saveBtnText}>حفظ التعديل</Text>
                 </TouchableOpacity>
               </View>
             </ScrollView>

@@ -54,6 +54,7 @@ registerHooks({
           "export const formatMoney=(amt,c='LYD')=>`${amt} ${c}`;" +
           "export const formatRate=(r)=>String(r);" +
           "export const generateTransactionsCsv=()=>''; " +
+          "export const generateDealsCsv=()=>''; " +
           "export const getPaymentMethodLabel=(m)=>m;"
         ),
         shortCircuit: true,
@@ -81,7 +82,20 @@ const {
 const {
   verifyPasswordRecoveryOtp,
   changeAccountPassword,
+  listAccountMfaFactors,
+  enrollAccountTotpMfa,
+  verifyAccountTotpMfa,
+  unenrollAccountMfaFactor,
 } = await import('../src/services/authService.ts');
+const {
+  updateTransactionMutation,
+  updateUsdDealMutation,
+  updateDebtMutation,
+  updateProcedureMutation,
+  addDebtRecordMutation,
+  settleDebtInstallmentMutation,
+  validateAndSanitizeBackupPayload,
+} = await import('../src/services/financialEngine.ts');
 const { CALM_DARK_THEME, CALM_LIGHT_THEME } = await import('../src/theme/calmTheme.ts');
 const { INITIAL_MALI_STATE } = await import('../src/data/initialData.ts');
 const { financialDate } = await import('../src/services/financialDate.ts');
@@ -89,6 +103,7 @@ const { PagedRows } = await import('../src/components/PagedRows.tsx');
 const { AuthScreen } = await import('../src/screens/AuthScreen.tsx');
 const { AdminDashboardScreen } = await import('../src/screens/AdminDashboardScreen.tsx');
 const { ExpensesScreen } = await import('../src/screens/ExpensesScreen.tsx');
+const { UsdDealsScreen } = await import('../src/screens/UsdDealsScreen.tsx');
 const { AccountsScreen } = await import('../src/screens/AccountsScreen.tsx');
 const { ProceduresDebtsScreen } = await import('../src/screens/ProceduresDebtsScreen.tsx');
 
@@ -125,11 +140,15 @@ function resetContext(overrides = {}) {
     mutationSessionGeneration: 1,
     currentUser: { id: 'cloud-user-1', name: 'Ahmed', email: 'ahmed@example.com', provider: 'email', createdAt: '2026-10-12', isLocalOnly: false },
     addTransaction: async () => true,
+    updateTransaction: async () => true,
     deleteTransaction: async () => true,
+    updateUsdDeal: async () => true,
     updateCategoryBudget: async () => true,
     deleteAccount: async () => true,
+    updateDebt: async () => true,
     deleteDebt: async () => true,
     deleteDebtInstallment: async () => true,
+    updateProcedure: async () => true,
     deleteProcedure: async () => true,
     ...restOverrides,
   };
@@ -471,4 +490,291 @@ test('PagedRows omits duplicate bottom pagination toolbar on horizontal carousel
   });
   assert.equal(vTree.root.findAllByProps({ accessibilityRole: 'toolbar' }).length, 2);
   await act(async () => { vTree.unmount(); });
+});
+
+test('financialEngine edit mutations preserve balance conservation, debt invariants, and private receipt validation', () => {
+  const userUuid = '11111111-1111-4111-8111-111111111111';
+  const validRef = `${MALI_RECEIPT_SCHEME}${userUuid}/receipts/doc-1.jpg`;
+  const startState = {
+    ...INITIAL_MALI_STATE,
+    accounts: [
+      { id: 'acc-1', name: 'الخزينة النقدية', bankName: 'نقدي', category: 'cash_lyd', currency: 'LYD', balance: 400, isCash: true, color: '#0D9488', updatedAt: '2026-10-12' },
+      { id: 'acc-2', name: 'المصرف', bankName: 'مصرف الأمان', category: 'bank_lyd', currency: 'LYD', balance: 1000, isCash: false, color: '#0284C7', updatedAt: '2026-10-12' },
+      { id: 'acc-usd', name: 'خزينة الدولار', bankName: 'نقدي', category: 'cash_usd', currency: 'USD', balance: 200, isCash: true, color: '#10B981', updatedAt: '2026-10-12' },
+    ],
+    contacts: [{ id: 'c-1', name: 'سالم', phone: '0911111111', role: 'تاجر عملة', createdAt: '2026-10-12' }],
+    transactions: [
+      { id: 'tx-exp', title: 'مصروف مكتب', type: 'expense', amount: 100, currency: 'LYD', category: 'مصاريف', accountId: 'acc-1', paymentMethod: 'cash', date: '2026-10-12' },
+      { id: 'tx-trf', title: 'تحويل داخلي', type: 'transfer', amount: 50, feeAmount: 2, currency: 'LYD', category: 'تحويل داخلي', accountId: 'acc-2', targetAccountId: 'acc-1', paymentMethod: 'transfer', date: '2026-10-12' },
+    ],
+    deals: [
+      {
+        id: 'deal-1',
+        dealNumber: 'USD-1001',
+        title: 'دفعة أولى',
+        counterparty: 'سالم',
+        contactId: 'c-1',
+        buyDate: '2026-10-12',
+        totalUsdBought: 100,
+        buyRate: 6.5,
+        grossLydCost: 650,
+        buyCommissionLyd: 0,
+        totalLydCost: 650,
+        effectiveBuyRate: 6.5,
+        buyPaymentMethod: 'cash',
+        sourceLydAccountId: 'acc-1',
+        usdHoldingAccountId: 'acc-usd',
+        soldUsd: 0,
+        personalTakenUsd: 0,
+        remainingUsd: 100,
+        totalLydReceived: 0,
+        realizedProfitLyd: 0,
+        status: 'open',
+        sales: [],
+      },
+    ],
+    debts: [],
+    procedures: [
+      {
+        id: 'proc-1',
+        title: 'اعتماد مستندي',
+        procedureType: 'اعتماد / حوالة خارجية',
+        bankOrEntity: 'المصرف التجاري',
+        status: 'in_progress',
+        stages: [{ id: 'st-1', title: 'التقديم', completed: false }],
+        createdAt: '2026-10-12',
+      },
+    ],
+  };
+
+  // Editing an expense across accounts reverses acc-1 (+100) and debits acc-2 (-250) atomically
+  const movedTxState = updateTransactionMutation(startState, {
+    txId: 'tx-exp',
+    title: 'أجهزة مكتبية',
+    amount: 250,
+    accountId: 'acc-2',
+    receiptImages: [validRef],
+    notes: 'تم التعديل',
+  });
+  assert.equal(movedTxState.accounts.find((a) => a.id === 'acc-1').balance, 500);
+  assert.equal(movedTxState.accounts.find((a) => a.id === 'acc-2').balance, 750);
+  assert.deepEqual(movedTxState.transactions[0].receiptImages, [validRef]);
+
+  // Refuses cross-currency move, cash overdraft, malicious receipts, or changing transfer amount
+  assert.equal(updateTransactionMutation(movedTxState, { txId: 'tx-exp', accountId: 'acc-usd' }), movedTxState);
+  assert.equal(updateTransactionMutation(movedTxState, { txId: 'tx-exp', accountId: 'acc-1', amount: 900 }), movedTxState);
+  assert.equal(updateTransactionMutation(movedTxState, { txId: 'tx-exp', receiptImages: ['https://evil.invalid/a.jpg'] }), movedTxState);
+  assert.equal(updateTransactionMutation(movedTxState, { txId: 'tx-trf', amount: 99 }), movedTxState);
+  const trfMeta = updateTransactionMutation(movedTxState, { txId: 'tx-trf', title: 'تحويل موثق', receiptImages: [validRef] });
+  assert.equal(trfMeta.transactions.find((t) => t.id === 'tx-trf').title, 'تحويل موثق');
+
+  // USD deal metadata edit preserves FX basis & sales
+  const editedDeal = updateUsdDealMutation(trfMeta, {
+    dealId: 'deal-1',
+    title: 'دفعة معدلة',
+    counterparty: 'مكتب النور',
+    counterpartyPhone: '0922222222',
+    notes: 'سعر ثابت',
+  });
+  assert.equal(editedDeal.deals[0].title, 'دفعة معدلة');
+  assert.equal(editedDeal.deals[0].totalLydCost, 650);
+
+  // Debt + installment with private receipts, totalAmount adjustment & paidAmount guard
+  const withDebt = addDebtRecordMutation(editedDeal, {
+    personName: 'طارق',
+    direction: 'receivable',
+    currency: 'LYD',
+    totalAmount: 200,
+    accountId: 'acc-1',
+    receiptImages: [validRef],
+    createdAt: '2026-10-12',
+  });
+  assert.equal(withDebt.accounts.find((a) => a.id === 'acc-1').balance, 300);
+  const debtId = withDebt.debts[0].id;
+  const withInst = settleDebtInstallmentMutation(withDebt, {
+    debtId,
+    amount: 120,
+    accountId: 'acc-1',
+    receiptImages: [validRef],
+    date: '2026-10-13',
+  });
+  assert.equal(withInst.accounts.find((a) => a.id === 'acc-1').balance, 420);
+
+  // Cannot reduce totalAmount below paidAmount (120) or trigger cash overdraft (> 420+200)
+  assert.equal(updateDebtMutation(withInst, { debtId, totalAmount: 100 }), withInst);
+  assert.equal(updateDebtMutation(withInst, { debtId, totalAmount: 800 }), withInst);
+
+  // Increasing debt from 200 -> 260 adjusts acc-1 (-60 => 360) and syncs initial tx atomically
+  const updatedDebtState = updateDebtMutation(withInst, { debtId, personName: 'طارق علي', totalAmount: 260, receiptImages: [validRef] });
+  assert.equal(updatedDebtState.debts[0].totalAmount, 260);
+  assert.equal(updatedDebtState.debts[0].remainingAmount, 140);
+  assert.equal(updatedDebtState.accounts.find((a) => a.id === 'acc-1').balance, 360);
+  const initTx = updatedDebtState.transactions.find((t) => t.id === updatedDebtState.debts[0].initialTransactionId);
+  assert.equal(initTx.amount, 260);
+  assert.ok(initTx.title.includes('طارق علي'));
+
+  // Editing debt back down to paidAmount (120) marks debt completed & restores +140
+  const settledViaEdit = updateDebtMutation(updatedDebtState, { debtId, totalAmount: 120 });
+  assert.equal(settledViaEdit.debts[0].status, 'completed');
+  assert.equal(settledViaEdit.debts[0].remainingAmount, 0);
+  assert.equal(settledViaEdit.accounts.find((a) => a.id === 'acc-1').balance, 500);
+
+  // Editing procedure validates type & private receipts cleanly, and survives backup sanitization
+  assert.equal(updateProcedureMutation(settledViaEdit, { procedureId: 'proc-1', procedureType: 'نوع غير مصرح' }), settledViaEdit);
+  const editedProc = updateProcedureMutation(settledViaEdit, {
+    procedureId: 'proc-1',
+    title: 'اعتماد مستندي محدث',
+    amount: 5000,
+    currency: 'USD',
+    receiptImages: [validRef],
+  });
+  assert.equal(editedProc.procedures[0].amount, 5000);
+  assert.deepEqual(editedProc.procedures[0].receiptImages, [validRef]);
+
+  const sanitized = validateAndSanitizeBackupPayload(JSON.stringify(editedProc), INITIAL_MALI_STATE);
+  assert.equal(sanitized.valid, true);
+  assert.deepEqual(sanitized.state.debts[0].receiptImages, [validRef]);
+  assert.deepEqual(sanitized.state.debts[0].installments[0].receiptImages, [validRef]);
+  assert.deepEqual(sanitized.state.procedures[0].receiptImages, [validRef]);
+});
+
+test('authService self-service TOTP MFA handles enroll, 6-digit validation, AAL2 verify, and unenroll', async () => {
+  const noSession = await listAccountMfaFactors(undefined, { auth: { getSession: async () => ({ data: { session: null } }) } });
+  assert.equal(noSession.ok, false);
+
+  let level = 'aal1';
+  let verifiedFactors = [];
+  const fakeClient = {
+    auth: {
+      getSession: async () => ({ data: { session: { user: { id: 'u-1', email: 'u@x.com', user_metadata: {}, app_metadata: { provider: 'email' } } } } }),
+      mfa: {
+        listFactors: async () => ({ data: { all: verifiedFactors, totp: verifiedFactors }, error: null }),
+        getAuthenticatorAssuranceLevel: async () => ({ data: { currentLevel: level, nextLevel: verifiedFactors.length ? 'aal2' : 'aal1' }, error: null }),
+        enroll: async () => ({ data: { id: 'fac-1', type: 'totp', totp: { secret: 'JBSWY3DPEHPK3PXP', uri: 'otpauth://totp/mali', qr_code: '<svg/>' } }, error: null }),
+        challengeAndVerify: async ({ factorId, code }) => {
+          if (factorId === 'fac-1' && code === '654321') {
+            level = 'aal2';
+            verifiedFactors = [{ id: 'fac-1', friendly_name: 'تطبيق Mali', factor_type: 'totp', status: 'verified', created_at: '2026-10-12' }];
+            return { data: { user: { id: 'u-1', email: 'u@x.com', user_metadata: {}, app_metadata: { provider: 'email' } } }, error: null };
+          }
+          return { data: null, error: { message: 'invalid code' } };
+        },
+        unenroll: async ({ factorId }) => {
+          if (level !== 'aal2') return { data: null, error: { message: 'aal2 required' } };
+          verifiedFactors = verifiedFactors.filter((f) => f.id !== factorId);
+          level = 'aal1';
+          return { data: { id: factorId }, error: null };
+        },
+      },
+    },
+  };
+
+  const enrolled = await enrollAccountTotpMfa('هاتفي', undefined, fakeClient);
+  assert.equal(enrolled.ok, true);
+  assert.equal(enrolled.factorId, 'fac-1');
+
+  const badOtp = await verifyAccountTotpMfa('fac-1', '12ab', undefined, fakeClient);
+  assert.equal(badOtp.ok, false);
+
+  const verified = await verifyAccountTotpMfa('fac-1', '654321', undefined, fakeClient);
+  assert.equal(verified.ok, true);
+  assert.equal(verified.currentLevel, 'aal2');
+
+  const status = await listAccountMfaFactors(undefined, fakeClient);
+  assert.equal(status.currentLevel, 'aal2');
+  assert.equal(status.verifiedTotpFactors.length, 1);
+
+  const removed = await unenrollAccountMfaFactor('fac-1', undefined, fakeClient);
+  assert.equal(removed.ok, true);
+});
+
+test('Edit Modals in ExpensesScreen, UsdDealsScreen, and ProceduresDebtsScreen submit cleanly with validation', async () => {
+  let editedTx = null;
+  let editedDeal = null;
+  let editedDebt = null;
+  let editedProc = null;
+
+  resetContext({
+    state: {
+      accounts: baseAccounts,
+      transactions: [
+        { id: 'tx-1', title: 'قهوة الصباح', type: 'expense', amount: 15, currency: 'LYD', category: 'أكل ومطاعم', accountId: 'acc-1', paymentMethod: 'cash', date: financialDate() },
+      ],
+      deals: [
+        { id: 'deal-1', dealNumber: 'USD-1', title: 'شراء أولى', counterparty: 'سالم', buyDate: '2026-10-12', totalUsdBought: 100, buyRate: 6, grossLydCost: 600, buyCommissionLyd: 0, totalLydCost: 600, effectiveBuyRate: 6, buyPaymentMethod: 'cash', sourceLydAccountId: 'acc-1', usdHoldingAccountId: 'acc-1', soldUsd: 0, personalTakenUsd: 0, remainingUsd: 100, totalLydReceived: 0, realizedProfitLyd: 0, status: 'open', sales: [] },
+      ],
+      debts: [
+        { id: 'debt-1', personName: 'خالد', direction: 'receivable', currency: 'LYD', totalAmount: 200, paidAmount: 50, remainingAmount: 150, status: 'active', installments: [{ id: 'i-1', amount: 50, date: '2026-10-12', paymentMethod: 'cash', settlementType: 'cash', accountId: 'acc-1' }], createdAt: '2026-10-12' },
+      ],
+      procedures: [
+        { id: 'proc-1', title: 'صك مصدق', procedureType: 'صك مصدق / مقاصة', bankOrEntity: 'مصرف الوحدة', status: 'in_progress', stages: [{ id: 's-1', title: 'الخطوة الأولى', completed: false }], createdAt: '2026-10-12' },
+      ],
+    },
+    updateTransaction: async (input) => { editedTx = input; return true; },
+    updateUsdDeal: async (input) => { editedDeal = input; return true; },
+    updateDebt: async (input) => { editedDebt = input; return true; },
+    updateProcedure: async (input) => { editedProc = input; return true; },
+  });
+
+  // 1. ExpensesScreen Edit Modal
+  let expTree;
+  await act(async () => { expTree = renderer.create(React.createElement(ExpensesScreen)); });
+  await act(async () => { expTree.root.findByProps({ accessibilityLabel: 'تعديل حركة قهوة الصباح' }).props.onPress(); });
+  await act(async () => { expTree.root.findByProps({ accessibilityLabel: 'مبلغ الحركة المعدل' }).props.onChangeText('35'); });
+  await act(async () => { await expTree.root.findByProps({ accessibilityLabel: 'حفظ تعديل الحركة' }).props.onPress(); });
+  assert.equal(editedTx?.txId, 'tx-1');
+  assert.equal(editedTx?.amount, 35);
+  await act(async () => { expTree.unmount(); });
+
+  // 2. UsdDealsScreen Edit Modal
+  let dealTree;
+  await act(async () => { dealTree = renderer.create(React.createElement(UsdDealsScreen)); });
+  await act(async () => { dealTree.root.findByProps({ accessibilityLabel: 'تعديل بيانات صفقة شراء أولى' }).props.onPress(); });
+  await act(async () => { dealTree.root.findByProps({ accessibilityLabel: 'عنوان الصفقة المعدل' }).props.onChangeText('شراء محدث'); });
+  await act(async () => { await dealTree.root.findByProps({ accessibilityLabel: 'حفظ تعديل الصفقة' }).props.onPress(); });
+  assert.equal(editedDeal?.dealId, 'deal-1');
+  assert.equal(editedDeal?.title, 'شراء محدث');
+  await act(async () => { dealTree.unmount(); });
+
+  // 3. ProceduresDebtsScreen Edit Debt (guard paidAmount) + Edit Procedure
+  let pdTree;
+  await act(async () => { pdTree = renderer.create(React.createElement(ProceduresDebtsScreen)); });
+  await act(async () => { pdTree.root.findByProps({ accessibilityLabel: 'تعديل دين خالد' }).props.onPress(); });
+  await act(async () => { pdTree.root.findByProps({ accessibilityLabel: 'إجمالي الدين المعدل' }).props.onChangeText('40'); });
+  await act(async () => { await pdTree.root.findByProps({ accessibilityLabel: 'حفظ تعديل الدين' }).props.onPress(); });
+  assert.equal(editedDebt, null); // Rejected because 40 < paidAmount 50
+  await act(async () => { pdTree.root.findByProps({ accessibilityLabel: 'إجمالي الدين المعدل' }).props.onChangeText('280'); });
+  await act(async () => { await pdTree.root.findByProps({ accessibilityLabel: 'حفظ تعديل الدين' }).props.onPress(); });
+  assert.equal(editedDebt?.totalAmount, 280);
+
+  const procTab = pdTree.root.findAllByType('TouchableOpacity').find((n) => nodeText(n).includes('الإجراءات'));
+  await act(async () => { procTab.props.onPress(); });
+  await act(async () => { pdTree.root.findByProps({ accessibilityLabel: 'تعديل إجراء صك مصدق' }).props.onPress(); });
+  await act(async () => { pdTree.root.findByProps({ accessibilityLabel: 'عنوان الإجراء المعدل' }).props.onChangeText('صك مصدق محدث'); });
+  await act(async () => { await pdTree.root.findByProps({ accessibilityLabel: 'حفظ تعديل الإجراء' }).props.onPress(); });
+  assert.equal(editedProc?.procedureId, 'proc-1');
+  assert.equal(editedProc?.title, 'صك مصدق محدث');
+  await act(async () => { pdTree.unmount(); });
+});
+
+test('src codebase retains zero react-hooks/exhaustive-deps suppressions', async () => {
+  const walk = async (dir) => {
+    const entries = await readdir(dir, { withFileTypes: true });
+    const files = [];
+    for (const entry of entries) {
+      const full = new URL((dir.pathname.endsWith('/') ? '' : '/') + entry.name + (entry.isDirectory() ? '/' : ''), dir);
+      if (entry.isDirectory()) files.push(...await walk(full));
+      else if (/\.(ts|tsx)$/.test(entry.name)) files.push(full);
+    }
+    return files;
+  };
+  const srcFiles = await walk(new URL('../src/', import.meta.url));
+  for (const file of srcFiles) {
+    const content = await readFile(file, 'utf8');
+    assert.equal(
+      content.includes('eslint-disable-next-line react-hooks/exhaustive-deps'),
+      false,
+      `Found forbidden react-hooks/exhaustive-deps suppression in ${file.pathname}`
+    );
+  }
 });
