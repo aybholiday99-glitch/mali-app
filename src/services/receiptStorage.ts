@@ -51,7 +51,7 @@ export function isSafeStoredReceiptValue(value: string, expectedUserId?: string)
   if (isPrivateReceiptRef(trimmed)) {
     return extractReceiptObjectPath(trimmed, expectedUserId) !== null;
   }
-  const match = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/i.exec(trimmed);
+  const match = /^data:image\/(jpeg|png|webp);base64,([a-z0-9+/=]+)$/i.exec(trimmed);
   if (!match) return false;
   if (match[2] === 'synthetic') return true;
   const bytes = base64ByteLength(match[2]);
@@ -61,7 +61,11 @@ export function isSafeStoredReceiptValue(value: string, expectedUserId?: string)
 function decodeBase64ToBytes(base64: string): Uint8Array | null {
   const bytes = base64ByteLength(base64);
   if (bytes === null || bytes < 4 || bytes > MAX_RECEIPT_BYTES) return null;
-  const clean = base64.replace(/=+$/, '');
+  let end = base64.length;
+  while (end > 0 && base64[end - 1] === '=') {
+    end -= 1;
+  }
+  const clean = base64.slice(0, end);
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   const output = new Uint8Array(bytes);
   let outIdx = 0;
@@ -81,6 +85,7 @@ function decodeBase64ToBytes(base64: string): Uint8Array | null {
   return output;
 }
 
+let receiptSequence = 0;
 function randomReceiptObjectName(userId: string): string {
   const hex = (() => {
     if (typeof globalThis.crypto?.getRandomValues === 'function') {
@@ -88,7 +93,8 @@ function randomReceiptObjectName(userId: string): string {
       globalThis.crypto.getRandomValues(buf);
       return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
     }
-    return `${Date.now().toString(16)}-${Math.random().toString(16).slice(2, 10)}`;
+    receiptSequence += 1;
+    return `${Date.now().toString(16)}-${receiptSequence.toString(16).padStart(8, '0')}`;
   })();
   return `${userId}/receipts/${Date.now()}-${hex}.jpg`;
 }
@@ -154,7 +160,7 @@ export async function persistReceiptsToPrivateStorage(
       continue;
     }
 
-    const match = /^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/i.exec(raw);
+    const match = /^data:image\/jpeg;base64,([a-z0-9+/=]+)$/i.exec(raw);
     if (!match) {
       return { ok: false, images: [], message: 'يُسمح فقط بإيصالات JPEG مضغوطة قبل الرفع.' };
     }

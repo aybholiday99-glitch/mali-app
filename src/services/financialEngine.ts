@@ -1670,9 +1670,9 @@ function sanitizeReceiptArray(value: unknown, strict: boolean): string[] | undef
     }
     const trimmed = entry.trim();
     const isPrivateRef =
-      /^mali-receipt:\/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/[A-Za-z0-9._/-]+$/i.test(trimmed) &&
+      /^mali-receipt:\/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/[a-z0-9._/-]+$/i.test(trimmed) &&
       !trimmed.includes('..');
-    const isRasterDataUrl = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed);
+    const isRasterDataUrl = /^data:image\/(jpeg|png|webp);base64,[a-z0-9+/=]+$/i.test(trimmed);
     if (!isPrivateRef && !isRasterDataUrl) {
       if (strict) throw new Error('رابط أو صيغة الإيصال غير مصرح بها.');
       continue;

@@ -27,7 +27,7 @@ export function PagedRows<T>({ items, label, children, resetKey = '', pageSize =
   useEffect(() => {
     if (position.scope === scope && position.page === page) return;
     let cancelled = false;
-    Promise.resolve().then(() => {
+    void Promise.resolve().then(() => {
       if (!cancelled) setPosition({ scope, page });
     });
     return () => {
