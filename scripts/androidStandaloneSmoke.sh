@@ -30,6 +30,13 @@ fail() {
   capture "failure" || true
   exit 1
 }
+read_focus() {
+  local win_dump disp_dump act_dump
+  win_dump="$(adb_call shell dumpsys window windows)" || return 1
+  disp_dump="$(adb_call shell dumpsys window displays 2>/dev/null || true)"
+  act_dump="$(adb_call shell dumpsys activity activities)" || return 1
+  printf '%s\n%s\n%s\n' "$win_dump" "$disp_dump" "$act_dump" | grep -E 'mCurrentFocus=' | tail -n 1 || true
+}
 check_app() {
   local label="$1" pid activities focus attempt
   # A process PID alone is not proof of a usable screen: system ANR dialogs
@@ -47,7 +54,9 @@ check_app() {
   fi
   # Require the actual focused window, not just an Activity record. AOSP can
   # show "Process system isn't responding" over a healthy Mali process.
-  focus="$(grep -E 'mCurrentFocus=' "android-standalone-evidence/$label-window.txt" | tail -n 1 || true)"
+  # Android 11+ prints mCurrentFocus under activity activities / window displays
+  # rather than `dumpsys window windows`.
+  focus="$(cat "android-standalone-evidence/$label-window.txt" "android-standalone-evidence/$label-activity.txt" 2>/dev/null | grep -E 'mCurrentFocus=' | tail -n 1 || true)"
   for attempt in 1 2 3; do
     if [[ "$focus" == *"Application Not Responding"* || "$focus" == *"isn't responding"* ]]; then
       fail "$label: Android ANR dialog has focus: $focus"
@@ -55,8 +64,7 @@ check_app() {
     [[ "$focus" == *"com.aybholiday.mali"* ]] && break
     [[ "$attempt" -eq 3 ]] && break
     sleep 5
-    focus="$(adb_call shell dumpsys window windows | grep -E 'mCurrentFocus=' | tail -n 1)" ||
-      fail "$label: cannot inspect focused Android window"
+    focus="$(read_focus)" || fail "$label: cannot inspect focused Android window"
   done
   printf '%s\n' "$focus" > "android-standalone-evidence/$label-focus.txt"
   [[ "$focus" == *"com.aybholiday.mali"* ]] ||
