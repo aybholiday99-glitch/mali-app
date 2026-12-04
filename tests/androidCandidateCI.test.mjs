@@ -25,6 +25,10 @@ test('Android emulator acceptance installs self-contained test-signed release in
   assert.match(standalone, /Failed to connect to development server/);
   assert.doesNotMatch(standalone, /adb reverse|expo start/);
   assert.match(releaseBuild, /apksigner/);
+  assert.match(releaseBuild, /EXPO_PUBLIC_MALI_CENTRAL_ONLY:\s*'true'/);
+  assert.match(workflow, /EXPO_PUBLIC_MALI_CENTRAL_ONLY:\s*'true'/);
+  const ciWorkflow = read('../.github/workflows/ci.yml');
+  assert.match(ciWorkflow, /build:web[\s\S]*EXPO_PUBLIC_MALI_CENTRAL_ONLY:\s*'true'/);
 });
 
 test('auth screen has no preset personal account chooser and browser requires login', () => {

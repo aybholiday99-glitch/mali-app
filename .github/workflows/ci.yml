@@ -22,6 +22,8 @@ jobs:
       - run: npm test
       - run: npx --no-install expo install --check
       - run: npm run build:web
+        env:
+          EXPO_PUBLIC_MALI_CENTRAL_ONLY: 'true'
       - name: Real Chrome UI and IndexedDB persistence acceptance
         run: npm run test:browser
         timeout-minutes: 8

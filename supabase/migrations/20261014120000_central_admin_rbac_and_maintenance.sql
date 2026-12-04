@@ -6,14 +6,30 @@ BEGIN;
 
 -- 1. Ensure auth.users has metadata columns for test harness & local PostgreSQL
 DO $$
+DECLARE
+  col RECORD;
 BEGIN
-  ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS raw_user_meta_data JSONB;
-  ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS raw_app_meta_data JSONB;
-  ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT clock_timestamp();
-  ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS last_sign_in_at TIMESTAMPTZ;
-  ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS banned_until TIMESTAMPTZ;
+  FOR col IN
+    SELECT * FROM (VALUES
+      ('raw_user_meta_data', 'JSONB'),
+      ('raw_app_meta_data', 'JSONB'),
+      ('created_at', 'TIMESTAMPTZ DEFAULT clock_timestamp()'),
+      ('last_sign_in_at', 'TIMESTAMPTZ'),
+      ('banned_until', 'TIMESTAMPTZ')
+    ) AS defs(column_name, column_def)
+  LOOP
+    IF EXISTS (
+      SELECT 1 FROM information_schema.tables
+      WHERE table_schema = 'auth' AND table_name = 'users'
+    ) AND NOT EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'auth' AND table_name = 'users' AND column_name = col.column_name
+    ) THEN
+      EXECUTE format('ALTER TABLE auth.users ADD COLUMN %I %s', col.column_name, col.column_def);
+    END IF;
+  END LOOP;
 EXCEPTION
-  WHEN undefined_table THEN
+  WHEN undefined_table OR insufficient_privilege THEN
     NULL;
 END $$;
 

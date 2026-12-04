@@ -13,53 +13,79 @@
 BEGIN;
 
 -- 1. Ensure storage schema and tables exist (idempotent in both managed Supabase and local PGlite)
-CREATE SCHEMA IF NOT EXISTS storage;
-
-CREATE TABLE IF NOT EXISTS storage.buckets (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  owner UUID,
-  created_at TIMESTAMPTZ DEFAULT now(),
-  updated_at TIMESTAMPTZ DEFAULT now(),
-  public BOOLEAN DEFAULT false,
-  avif_autodetection BOOLEAN DEFAULT false,
-  file_size_limit BIGINT,
-  allowed_mime_types TEXT[],
-  owner_id TEXT
-);
-
-CREATE TABLE IF NOT EXISTS storage.objects (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  bucket_id TEXT REFERENCES storage.buckets(id),
-  name TEXT,
-  owner UUID,
-  created_at TIMESTAMPTZ DEFAULT now(),
-  updated_at TIMESTAMPTZ DEFAULT now(),
-  last_accessed_at TIMESTAMPTZ DEFAULT now(),
-  metadata JSONB,
-  path_tokens TEXT[] GENERATED ALWAYS AS (string_to_array(name, '/')) STORED,
-  version TEXT,
-  owner_id TEXT
-);
-
--- Ensure storage.foldername function exists
-CREATE OR REPLACE FUNCTION storage.foldername(name TEXT)
-RETURNS TEXT[]
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  _parts TEXT[];
+DO $$
 BEGIN
-  IF name IS NULL THEN
-    RETURN NULL;
+  CREATE SCHEMA IF NOT EXISTS storage;
+EXCEPTION
+  WHEN insufficient_privilege THEN
+    NULL;
+END $$;
+
+DO $$
+BEGIN
+  IF to_regclass('storage.buckets') IS NULL THEN
+    CREATE TABLE IF NOT EXISTS storage.buckets (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      owner UUID,
+      created_at TIMESTAMPTZ DEFAULT now(),
+      updated_at TIMESTAMPTZ DEFAULT now(),
+      public BOOLEAN DEFAULT false,
+      avif_autodetection BOOLEAN DEFAULT false,
+      file_size_limit BIGINT,
+      allowed_mime_types TEXT[],
+      owner_id TEXT
+    );
   END IF;
-  SELECT string_to_array(name, '/') INTO _parts;
-  IF array_length(_parts, 1) <= 1 THEN
-    RETURN ARRAY[]::TEXT[];
+
+  IF to_regclass('storage.objects') IS NULL THEN
+    CREATE TABLE IF NOT EXISTS storage.objects (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      bucket_id TEXT REFERENCES storage.buckets(id),
+      name TEXT,
+      owner UUID,
+      created_at TIMESTAMPTZ DEFAULT now(),
+      updated_at TIMESTAMPTZ DEFAULT now(),
+      last_accessed_at TIMESTAMPTZ DEFAULT now(),
+      metadata JSONB,
+      path_tokens TEXT[] GENERATED ALWAYS AS (string_to_array(name, '/')) STORED,
+      version TEXT,
+      owner_id TEXT
+    );
   END IF;
-  RETURN _parts[1:array_length(_parts, 1) - 1];
-END;
-$$;
+EXCEPTION
+  WHEN insufficient_privilege THEN
+    NULL;
+END $$;
+
+-- Ensure storage.foldername function exists when missing (owned by storage_admin on hosted Supabase)
+DO $$
+BEGIN
+  IF to_regprocedure('storage.foldername(text)') IS NULL THEN
+    CREATE OR REPLACE FUNCTION storage.foldername(name TEXT)
+    RETURNS TEXT[]
+    LANGUAGE plpgsql
+    SECURITY INVOKER
+    SET search_path = ''
+    AS $fn$
+    DECLARE
+      _parts TEXT[];
+    BEGIN
+      IF name IS NULL THEN
+        RETURN NULL;
+      END IF;
+      SELECT pg_catalog.string_to_array(name, '/') INTO _parts;
+      IF pg_catalog.array_length(_parts, 1) <= 1 THEN
+        RETURN ARRAY[]::TEXT[];
+      END IF;
+      RETURN _parts[1:pg_catalog.array_length(_parts, 1) - 1];
+    END;
+    $fn$;
+  END IF;
+EXCEPTION
+  WHEN insufficient_privilege THEN
+    NULL;
+END $$;
 
 -- 2. Define private storage bucket 'mali-receipts'
 INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
@@ -76,12 +102,18 @@ ON CONFLICT (id) DO UPDATE SET
   allowed_mime_types = EXCLUDED.allowed_mime_types,
   updated_at = now();
 
--- 3. Enable and FORCE RLS on storage.objects and storage.buckets
-ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
-ALTER TABLE storage.objects FORCE ROW LEVEL SECURITY;
+-- 3. Enable and FORCE RLS on storage.objects and storage.buckets when owned (already enabled on Supabase)
+DO $$
+BEGIN
+  ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE storage.objects FORCE ROW LEVEL SECURITY;
 
-ALTER TABLE storage.buckets ENABLE ROW LEVEL SECURITY;
-ALTER TABLE storage.buckets FORCE ROW LEVEL SECURITY;
+  ALTER TABLE storage.buckets ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE storage.buckets FORCE ROW LEVEL SECURITY;
+EXCEPTION
+  WHEN insufficient_privilege THEN
+    NULL;
+END $$;
 
 -- 4. Explicitly REVOKE ALL permissions from anon and PUBLIC
 REVOKE ALL ON TABLE storage.objects FROM anon;
@@ -93,7 +125,13 @@ REVOKE ALL ON TABLE storage.buckets FROM PUBLIC;
 GRANT USAGE ON SCHEMA storage TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE storage.objects TO authenticated;
 GRANT SELECT ON TABLE storage.buckets TO authenticated;
-GRANT EXECUTE ON FUNCTION storage.foldername(TEXT) TO authenticated;
+DO $$
+BEGIN
+  GRANT EXECUTE ON FUNCTION storage.foldername(TEXT) TO authenticated;
+EXCEPTION
+  WHEN insufficient_privilege THEN
+    NULL;
+END $$;
 
 -- 5. Drop existing policies on storage.objects for mali-receipts (Idempotency)
 DROP POLICY IF EXISTS "mali_receipts_select_authenticated" ON storage.objects;
