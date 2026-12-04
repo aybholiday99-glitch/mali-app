@@ -1,6 +1,11 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { createClient, SupabaseClient, User } from '@supabase/supabase-js';
 import { Platform } from 'react-native';
+import { SerialQueue } from './serialQueue';
+import { clearAuthTokenStorage, getAuthTokenStorage } from './authTokenStorage';
+import { isAuthStorageKey, mayRemoveLegacyAuthValue } from './nativeAuthStorageCore';
+import { NATIVE_OAUTH_REDIRECT, nativeOAuthFailure, performNativeOAuth, type NativeOAuthFailure } from './nativeOAuthCore';
+import { CENTRAL_SERVER_ONLY } from './centralStoragePolicy';
 import { INITIAL_MALI_STATE } from '../data/initialData';
 import { AuthProviderType, AuthUser, SupabaseConfig } from '../types/mali';
 
@@ -33,10 +38,20 @@ export interface AuthResponse {
   ok?: boolean;
   message: string;
   user?: AuthUser;
+  failureKind?: NativeOAuthFailure;
 }
 
 let sharedClient: SupabaseClient | null = null;
 let sharedClientKey = '';
+const authOperations = new SerialQueue();
+let oauthCallbackInFlight: Promise<AuthUser | null> | null = null;
+let nativeAuthGeneration = 0;
+let nativeOAuthAttempt: { controller: AbortController; key: string; promise: Promise<AuthResponse>; accepted: boolean } | null = null;
+function cancelNativeOAuth() { nativeAuthGeneration++; nativeOAuthAttempt?.controller.abort(); }
+
+function authStorageKey(url: string) {
+  return 'mali_supabase_auth_' + new URL(url).hostname.replace(/[^a-zA-Z0-9.-]/g, '_');
+}
 
 function sanitizeConfig(config?: Partial<SupabaseConfig>): { url: string; anonKey: string } {
   const url = (config?.url || DEFAULT_SUPABASE_URL).trim().replace(/\/+$/, '');
@@ -51,14 +66,15 @@ export function getSharedSupabaseClient(config?: Partial<SupabaseConfig>): Supab
   const { url, anonKey } = sanitizeConfig(config);
   const key = `${url}::${anonKey}`;
   if (!sharedClient || sharedClientKey !== key) {
+    if (nativeOAuthAttempt && sharedClientKey !== key) cancelNativeOAuth();
     sharedClient = createClient(url, anonKey, {
       auth: {
         persistSession: true,
         autoRefreshToken: true,
-        detectSessionInUrl: Platform.OS === 'web',
+        detectSessionInUrl: false,
         flowType: 'pkce',
-        storage: AsyncStorage,
-        storageKey: 'mali_supabase_auth_token',
+        storage: getAuthTokenStorage(authStorageKey(url)),
+        storageKey: authStorageKey(url),
       },
     });
     sharedClientKey = key;
@@ -130,17 +146,14 @@ export async function purgeLegacyInsecureStorage(): Promise<void> {
 }
 
 async function saveLocalSessionSummary(user: AuthUser): Promise<void> {
-  const safeSummary: AuthUser = {
-    id: user.id,
-    name: user.name,
-    email: user.email,
-    phone: user.phone,
-    avatarUrl: user.avatarUrl,
+  // Store only non-PII routing/identity summary in AsyncStorage; omit email, phone, name, and avatarUrl.
+  // Cloud sessions are always re-verified via platform SecureStore + supabase.auth.getUser().
+  const minimalSummary = {
+    id: user.isLocalOnly ? 'local-offline-guest' : user.id,
     provider: user.provider,
     isLocalOnly: Boolean(user.isLocalOnly),
-    createdAt: user.createdAt,
   };
-  await AsyncStorage.setItem(MALI_AUTH_SESSION_KEY, JSON.stringify(safeSummary));
+  await AsyncStorage.setItem(MALI_AUTH_SESSION_KEY, JSON.stringify(minimalSummary));
 }
 
 /**
@@ -173,15 +186,12 @@ export async function getStoredAuthSession(config?: Partial<SupabaseConfig>): Pr
         await saveLocalSessionSummary(verifiedUser);
         return verifiedUser;
       }
-      return mapSupabaseUserToAuthUser(sessionData.session.user);
+      return null;
     }
 
     const rawLocal = await AsyncStorage.getItem(MALI_AUTH_SESSION_KEY);
     if (rawLocal) {
-      const parsed = JSON.parse(rawLocal) as AuthUser;
-      if (parsed && parsed.isLocalOnly === true && parsed.id === 'local-offline-guest') {
-        return parsed;
-      }
+      // Never silently auto-restore unverified guest sessions from plaintext device storage.
       await AsyncStorage.removeItem(MALI_AUTH_SESSION_KEY);
     }
   } catch {
@@ -194,19 +204,27 @@ export async function getPersistedSessionUser(config?: Partial<SupabaseConfig>):
   return getStoredAuthSession(config);
 }
 
-export async function clearAuthSession(config?: Partial<SupabaseConfig>): Promise<void> {
+async function clearAuthSessionImpl(config?: Partial<SupabaseConfig>): Promise<void> {
   await purgeLegacyInsecureStorage();
   try {
     const supabase = getSharedSupabaseClient(config);
-    await supabase.auth.signOut();
+    await supabase.auth.signOut({ scope: 'local' });
   } catch {
     // ignore network errors on signOut
   }
+  // Cleanup failures must reach the caller; successful local sign-out must not
+  // be reported while credentials remain usable in secure/legacy storage.
+  const { url } = sanitizeConfig(config);
+  let cleanupFailed = false;
+  try { await clearAuthTokenStorage(authStorageKey(url)); } catch { cleanupFailed = true; }
   try {
-    await AsyncStorage.removeItem(MALI_AUTH_SESSION_KEY);
-  } catch {
-    // ignore
-  }
+    const legacyKeys = [MALI_AUTH_SESSION_KEY, 'mali_supabase_auth_token'];
+    for (const key of await AsyncStorage.getAllKeys()) {
+      if (isAuthStorageKey('mali_supabase_auth_token', key)
+        && mayRemoveLegacyAuthValue('mali_supabase_auth_token', key, await AsyncStorage.getItem(key))) legacyKeys.push(key);
+    }
+    await AsyncStorage.multiRemove(legacyKeys);
+  } catch { cleanupFailed = true; }
   if (Platform.OS === 'web' && typeof window !== 'undefined' && window.localStorage) {
     try {
       window.localStorage.removeItem(MALI_AUTH_SESSION_KEY);
@@ -214,6 +232,7 @@ export async function clearAuthSession(config?: Partial<SupabaseConfig>): Promis
       // ignore
     }
   }
+  if (cleanupFailed) throw new Error('تعذر تأكيد إزالة بيانات الدخول من الجهاز. يرجى إعادة محاولة تسجيل الخروج.');
 }
 
 export async function savePersistedSessionUser(
@@ -244,7 +263,10 @@ export async function savePersistedSessionUser(
  * الدخول في وضع الضيف المحلي فقط (Offline Guest Mode)
  * معزول تماماً ولا يمنح أي صلاحيات وصول إلى قاعدة البيانات السحابية
  */
-export async function startOfflineGuestSession(): Promise<AuthUser> {
+async function startOfflineGuestSessionImpl(): Promise<AuthUser> {
+  if (CENTRAL_SERVER_ONLY) {
+    throw new Error('الدخول المحلي غير متاح؛ يلزم تسجيل الدخول بحساب موثق.');
+  }
   await purgeLegacyInsecureStorage();
   const guestUser: AuthUser = {
     id: 'local-offline-guest',
@@ -261,7 +283,7 @@ export async function startOfflineGuestSession(): Promise<AuthUser> {
 /**
  * إنشاء حساب جديد حصرياً عبر Supabase Auth الرسمي
  */
-export async function registerWithEmail(
+async function registerWithEmailImpl(
   name: string,
   email: string,
   password: string,
@@ -313,7 +335,7 @@ export async function registerWithEmail(
       return {
         success: false,
         ok: false,
-        message: `تعذر إنشاء الحساب: ${error.message}`,
+        message: 'تعذر إنشاء الحساب. تحقق من الاتصال وصحة البريد وكلمة المرور، ثم أعد المحاولة.',
       };
     }
 
@@ -343,7 +365,7 @@ export async function registerWithEmail(
         success: true,
         ok: true,
         user: verifiedUser,
-        message: 'تم إنشاء حسابك وتفعيل الخزنة السحابية المشفرة بنجاح.',
+        message: 'تم إنشاء حسابك السحابي بنجاح.',
       };
     }
 
@@ -353,13 +375,13 @@ export async function registerWithEmail(
       success: true,
       ok: true,
       user: verifiedUser,
-      message: 'تم إنشاء حسابك وتفعيل الخزنة السحابية المشفرة بنجاح.',
+      message: 'تم إنشاء حسابك السحابي بنجاح.',
     };
-  } catch (e: any) {
+  } catch {
     return {
       success: false,
       ok: false,
-      message: `تعذر الاتصال بخادم المصادقة السحابي: ${e?.message || 'تحقق من اتصالك بالإنترنت'}`,
+      message: 'تعذر الاتصال بخادم المصادقة السحابي. تحقق من اتصالك بالإنترنت ثم أعد المحاولة.',
     };
   }
 }
@@ -379,7 +401,7 @@ export async function signUpWithEmail(
 /**
  * تسجيل الدخول بالبريد الإلكتروني وكلمة المرور حصرياً عبر Supabase Auth الرسمي
  */
-export async function loginWithEmail(
+async function loginWithEmailImpl(
   email: string,
   password: string,
   config?: Partial<SupabaseConfig>
@@ -417,11 +439,11 @@ export async function loginWithEmail(
       user: verifiedUser,
       message: 'تم تسجيل الدخول السحابي بنجاح.',
     };
-  } catch (e: any) {
+  } catch {
     return {
       success: false,
       ok: false,
-      message: `تعذر الاتصال بخادم المصادقة: ${e?.message || 'تحقق من اتصالك بالإنترنت'}`,
+      message: 'تعذر الاتصال بخادم المصادقة. تحقق من اتصالك بالإنترنت ثم أعد المحاولة.',
     };
   }
 }
@@ -454,7 +476,7 @@ export async function resetPasswordByEmail(
     const redirectTo =
       Platform.OS === 'web' && typeof window !== 'undefined'
         ? `${window.location.origin}${window.location.pathname}`
-        : undefined;
+        : NATIVE_OAUTH_REDIRECT;
 
     const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
       redirectTo,
@@ -464,7 +486,7 @@ export async function resetPasswordByEmail(
       return {
         success: false,
         ok: false,
-        message: `تعذر إرسال رابط استعادة كلمة المرور: ${error.message}`,
+        message: 'تعذر إرسال رابط أو رمز استعادة كلمة المرور. تحقق من الاتصال ثم أعد المحاولة.',
       };
     }
 
@@ -472,13 +494,13 @@ export async function resetPasswordByEmail(
       success: true,
       ok: true,
       message:
-        'تم إرسال رابط آمن لإعادة تعيين كلمة المرور إلى بريدك الإلكتروني عبر Supabase Auth.',
+        'تم إرسال بريد الاستعادة (الرابط أو رمز التحقق) إلى بريدك الإلكتروني عبر Supabase Auth.',
     };
-  } catch (e: any) {
+  } catch {
     return {
       success: false,
       ok: false,
-      message: `تعذر الاتصال بخادم المصادقة: ${e?.message || 'خطأ في الشبكة'}`,
+      message: 'تعذر الاتصال بخادم المصادقة. تحقق من الاتصال ثم أعد المحاولة.',
     };
   }
 }
@@ -514,7 +536,7 @@ export async function resetUserPasswordLocal(
       return {
         success: false,
         ok: false,
-        message: `تعذر تحديث كلمة المرور: ${error.message}`,
+        message: 'تعذر تحديث كلمة المرور. افتح رابط استعادة جديداً وتحقق من الاتصال ثم أعد المحاولة.',
       };
     }
     return {
@@ -528,9 +550,337 @@ export async function resetUserPasswordLocal(
 }
 
 /**
+ * التحقق من رمز الاستعادة المُرسل للبريد وتعيين كلمة مرور جديدة عبر Supabase Auth (لنظام Android والويب).
+ */
+export async function verifyPasswordRecoveryOtp(
+  email: string,
+  token: string,
+  newPassword: string,
+  supabaseConfig?: Partial<SupabaseConfig>
+): Promise<AuthResponse> {
+  await purgeLegacyInsecureStorage();
+  const cleanEmail = email.trim().toLowerCase();
+  const cleanToken = token.trim();
+  if (!cleanEmail || !cleanEmail.includes('@')) {
+    return { success: false, ok: false, message: 'يرجى إدخال بريد إلكتروني صحيح.' };
+  }
+  if (!cleanToken || cleanToken.length < 6) {
+    return { success: false, ok: false, message: 'يرجى إدخال رمز التحقق المُرسل إلى بريدك (6 أرقام فأكثر).' };
+  }
+  const strength = validatePasswordStrength(newPassword);
+  if (!strength.valid) {
+    return {
+      success: false,
+      ok: false,
+      message: strength.message || 'كلمة المرور الجديدة يجب أن تكون 8 خانات على الأقل.',
+    };
+  }
+  try {
+    const supabase = getSharedSupabaseClient(supabaseConfig);
+    const { data, error } = await supabase.auth.verifyOtp({
+      email: cleanEmail,
+      token: cleanToken,
+      type: 'recovery',
+    });
+    if (error || !data?.user) {
+      return {
+        success: false,
+        ok: false,
+        message: 'رمز التحقق غير صحيح أو منتهي الصلاحية. اطلب رمزاً جديداً ثم أعد المحاولة.',
+      };
+    }
+    const { data: updatedData, error: updateError } = await supabase.auth.updateUser({
+      password: newPassword,
+    });
+    if (updateError) {
+      return {
+        success: false,
+        ok: false,
+        message: 'تعذر تحديث كلمة المرور بعد التحقق. أعد المحاولة.',
+      };
+    }
+    const authUser = mapSupabaseUserToAuthUser(updatedData?.user || data.user);
+    await saveLocalSessionSummary(authUser);
+    return {
+      success: true,
+      ok: true,
+      user: authUser,
+      message: 'تم التحقق وتحديث كلمة المرور بنجاح.',
+    };
+  } catch {
+    return {
+      success: false,
+      ok: false,
+      message: 'تعذر الاتصال بخادم المصادقة. تحقق من الاتصال ثم أعد المحاولة.',
+    };
+  }
+}
+
+export async function changeAccountPassword(
+  newPassword: string,
+  supabaseConfig?: Partial<SupabaseConfig>
+): Promise<AuthResponse> {
+  await purgeLegacyInsecureStorage();
+  const strength = validatePasswordStrength(newPassword);
+  if (!strength.valid) {
+    return {
+      success: false,
+      ok: false,
+      message: strength.message || 'كلمة المرور يجب أن تكون 8 خانات على الأقل.',
+    };
+  }
+  try {
+    const supabase = getSharedSupabaseClient(supabaseConfig);
+    const { data: sessionData } = await supabase.auth.getSession();
+    if (!sessionData?.session?.user) {
+      return {
+        success: false,
+        ok: false,
+        message: 'يلزم وجود جلسة موثّقة نشطة لتغيير كلمة المرور.',
+      };
+    }
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
+    if (error) {
+      return {
+        success: false,
+        ok: false,
+        message: 'تعذر تحديث كلمة المرور على الخادم. أعد تسجيل الدخول وحاول مجدداً.',
+      };
+    }
+    return {
+      success: true,
+      ok: true,
+      message: 'تم تحديث كلمة المرور في حسابك السحابي بنجاح.',
+    };
+  } catch {
+    return {
+      success: false,
+      ok: false,
+      message: 'تعذر الاتصال بخادم المصادقة.',
+    };
+  }
+}
+
+export interface MfaFactorSummary {
+  id: string;
+  friendlyName: string;
+  factorType: string;
+  status: string;
+  createdAt?: string;
+}
+
+export interface AccountMfaStatus {
+  ok: boolean;
+  supported: boolean;
+  currentLevel: 'aal1' | 'aal2' | 'unknown';
+  nextLevel: 'aal1' | 'aal2' | 'unknown';
+  verifiedTotpFactors: MfaFactorSummary[];
+  unverifiedTotpFactors: MfaFactorSummary[];
+  message: string;
+}
+
+export interface MfaEnrollResult {
+  ok: boolean;
+  factorId?: string;
+  secret?: string;
+  uri?: string;
+  qrCode?: string;
+  message: string;
+}
+
+export interface MfaActionResult {
+  ok: boolean;
+  currentLevel?: 'aal1' | 'aal2' | 'unknown';
+  message: string;
+}
+
+function normalizeAalLevel(value: unknown): 'aal1' | 'aal2' | 'unknown' {
+  if (value === 'aal1' || value === 'aal2') return value;
+  return 'unknown';
+}
+
+export async function listAccountMfaFactors(
+  supabaseConfig?: Partial<SupabaseConfig>,
+  clientOverride?: SupabaseClient
+): Promise<AccountMfaStatus> {
+  try {
+    const client = clientOverride || getSharedSupabaseClient(supabaseConfig);
+    const { data: sessionData } = await client.auth.getSession();
+    if (!sessionData?.session?.user) {
+      return {
+        ok: false,
+        supported: false,
+        currentLevel: 'unknown',
+        nextLevel: 'unknown',
+        verifiedTotpFactors: [],
+        unverifiedTotpFactors: [],
+        message: 'يلزم تسجيل الدخول بحساب سحابي نشط لإدارة التحقق الثنائي.',
+      };
+    }
+    if (!client.auth.mfa?.listFactors || !client.auth.mfa?.getAuthenticatorAssuranceLevel) {
+      return {
+        ok: false,
+        supported: false,
+        currentLevel: 'unknown',
+        nextLevel: 'unknown',
+        verifiedTotpFactors: [],
+        unverifiedTotpFactors: [],
+        message: 'خادم المصادقة لا يدعم التحقق الثنائي في هذه الجلسة.',
+      };
+    }
+    const [factorsRes, aalRes] = await Promise.all([
+      client.auth.mfa.listFactors(),
+      client.auth.mfa.getAuthenticatorAssuranceLevel(),
+    ]);
+    if (factorsRes.error || aalRes.error) {
+      return {
+        ok: false,
+        supported: true,
+        currentLevel: 'unknown',
+        nextLevel: 'unknown',
+        verifiedTotpFactors: [],
+        unverifiedTotpFactors: [],
+        message: 'تعذر جلب حالة التحقق الثنائي من الخادم.',
+      };
+    }
+    const allFactors = (factorsRes.data?.all || []).map((f) => ({
+      id: f.id,
+      friendlyName: f.friendly_name || 'تطبيق المصادقة',
+      factorType: f.factor_type,
+      status: f.status,
+      createdAt: f.created_at,
+    }));
+    const totpFactors = allFactors.filter((f) => f.factorType === 'totp');
+    return {
+      ok: true,
+      supported: true,
+      currentLevel: normalizeAalLevel(aalRes.data?.currentLevel),
+      nextLevel: normalizeAalLevel(aalRes.data?.nextLevel),
+      verifiedTotpFactors: totpFactors.filter((f) => f.status === 'verified'),
+      unverifiedTotpFactors: totpFactors.filter((f) => f.status !== 'verified'),
+      message: 'تم تحميل إعدادات التحقق الثنائي.',
+    };
+  } catch {
+    return {
+      ok: false,
+      supported: false,
+      currentLevel: 'unknown',
+      nextLevel: 'unknown',
+      verifiedTotpFactors: [],
+      unverifiedTotpFactors: [],
+      message: 'تعذر الاتصال بخادم المصادقة للتحقق من عوامل الأمان.',
+    };
+  }
+}
+
+export async function enrollAccountTotpMfa(
+  friendlyName = 'تطبيق Mali',
+  supabaseConfig?: Partial<SupabaseConfig>,
+  clientOverride?: SupabaseClient
+): Promise<MfaEnrollResult> {
+  try {
+    const client = clientOverride || getSharedSupabaseClient(supabaseConfig);
+    const { data: sessionData } = await client.auth.getSession();
+    if (!sessionData?.session?.user) {
+      return { ok: false, message: 'يلزم تسجيل الدخول بحساب سحابي نشط لتفعيل التحقق الثنائي.' };
+    }
+    const cleanName = friendlyName.trim().slice(0, 60) || 'تطبيق Mali';
+    const { data, error } = await client.auth.mfa.enroll({
+      factorType: 'totp',
+      friendlyName: cleanName,
+    });
+    if (error || !data?.id || !data?.totp?.secret) {
+      return { ok: false, message: 'تعذر بدء إعداد التحقق الثنائي (TOTP) على الخادم.' };
+    }
+    return {
+      ok: true,
+      factorId: data.id,
+      secret: data.totp.secret,
+      uri: data.totp.uri,
+      qrCode: data.totp.qr_code,
+      message: 'أدخل المفتاح السري في تطبيق المصادقة ثم أدخل الرمز السداسي للتفعيل.',
+    };
+  } catch {
+    return { ok: false, message: 'تعذر الاتصال بخادم المصادقة أثناء إعداد التحقق الثنائي.' };
+  }
+}
+
+export async function verifyAccountTotpMfa(
+  factorId: string,
+  code: string,
+  supabaseConfig?: Partial<SupabaseConfig>,
+  clientOverride?: SupabaseClient
+): Promise<MfaActionResult> {
+  const cleanFactorId = factorId.trim();
+  const cleanCode = code.replace(/\s+/g, '');
+  if (!cleanFactorId) {
+    return { ok: false, message: 'معرّف عامل التحقق الثنائي مفقود.' };
+  }
+  if (!/^\d{6}$/.test(cleanCode)) {
+    return { ok: false, message: 'أدخل رمز التحقق المكوّن من 6 أرقام من تطبيق المصادقة.' };
+  }
+  try {
+    const client = clientOverride || getSharedSupabaseClient(supabaseConfig);
+    const { data: sessionData } = await client.auth.getSession();
+    if (!sessionData?.session?.user) {
+      return { ok: false, message: 'يلزم تسجيل الدخول بحساب سحابي نشط لإتمام التحقق.' };
+    }
+    const { data, error } = await client.auth.mfa.challengeAndVerify({
+      factorId: cleanFactorId,
+      code: cleanCode,
+    });
+    if (error) {
+      return { ok: false, message: 'رمز التحقق غير صحيح أو منتهي الصلاحية. حاول برمز جديد.' };
+    }
+    if (data?.user) {
+      await saveLocalSessionSummary(mapSupabaseUserToAuthUser(data.user));
+    }
+    return {
+      ok: true,
+      currentLevel: 'aal2',
+      message: 'تم التحقق وتفعيل الحماية الثنائية (AAL2) بنجاح.',
+    };
+  } catch {
+    return { ok: false, message: 'تعذر التحقق من الرمز مع الخادم. حاول مجدداً.' };
+  }
+}
+
+export async function unenrollAccountMfaFactor(
+  factorId: string,
+  supabaseConfig?: Partial<SupabaseConfig>,
+  clientOverride?: SupabaseClient
+): Promise<MfaActionResult> {
+  const cleanFactorId = factorId.trim();
+  if (!cleanFactorId) {
+    return { ok: false, message: 'معرّف عامل التحقق مفقود.' };
+  }
+  try {
+    const client = clientOverride || getSharedSupabaseClient(supabaseConfig);
+    const { data: sessionData } = await client.auth.getSession();
+    if (!sessionData?.session?.user) {
+      return { ok: false, message: 'يلزم تسجيل الدخول بحساب سحابي نشط.' };
+    }
+    const { error } = await client.auth.mfa.unenroll({ factorId: cleanFactorId });
+    if (error) {
+      return {
+        ok: false,
+        message: 'تعذر إلغاء التحقق الثنائي. تأكد من توثيق الجلسة برمز التحقق أولاً (AAL2).',
+      };
+    }
+    return {
+      ok: true,
+      currentLevel: 'aal1',
+      message: 'تم إلغاء عامل التحقق الثنائي المحدد بنجاح.',
+    };
+  } catch {
+    return { ok: false, message: 'تعذر الاتصال بخادم المصادقة لإلغاء التحقق الثنائي.' };
+  }
+}
+
+/**
  * معالجة عودة نافذة OAuth (PKCE Code أو Session) والتحقق الصارم من المصدر (Origin)
  */
-export async function consumeOAuthRedirectIfPresent(
+async function consumeOAuthRedirectImpl(
   supabaseConfig?: Partial<SupabaseConfig>
 ): Promise<AuthUser | null> {
   await purgeLegacyInsecureStorage();
@@ -553,7 +903,8 @@ export async function consumeOAuthRedirectIfPresent(
 
   try {
     if (code) {
-      await supabase.auth.exchangeCodeForSession(code);
+      const { error: exchangeError } = await supabase.auth.exchangeCodeForSession(code);
+      if (exchangeError) throw new Error('تعذر إكمال التحقق من رابط الدخول.');
     }
 
     if (window.history?.replaceState) {
@@ -573,7 +924,7 @@ export async function consumeOAuthRedirectIfPresent(
         {
           type: 'MALI_OAUTH_CALLBACK_COMPLETE',
           hasError: Boolean(errorParam) || !verifiedUser,
-          errorMessage: errorParam || undefined,
+          errorMessage: errorParam ? 'تعذر إكمال مصادقة المزود. افتح طلب دخول جديداً.' : undefined,
         },
         targetOrigin
       );
@@ -587,13 +938,13 @@ export async function consumeOAuthRedirectIfPresent(
     }
 
     return verifiedUser;
-  } catch (err: any) {
+  } catch {
     if (window.opener && window.opener !== window) {
       window.opener.postMessage(
         {
           type: 'MALI_OAUTH_CALLBACK_COMPLETE',
           hasError: true,
-          errorMessage: err?.message || 'فشل التحقق من جلسة OAuth',
+          errorMessage: 'فشل التحقق من جلسة OAuth. افتح طلب دخول جديداً.',
         },
         targetOrigin
       );
@@ -629,6 +980,7 @@ export async function launchSocialOAuthWindow(
   provider: 'google' | 'facebook',
   supabaseConfig?: Partial<SupabaseConfig>
 ): Promise<AuthResponse> {
+  if (Platform.OS !== 'web') return launchNativeSocialOAuth(provider, supabaseConfig);
   await purgeLegacyInsecureStorage();
   const providerLabel = provider === 'google' ? 'Google' : 'Facebook';
 
@@ -637,7 +989,7 @@ export async function launchSocialOAuthWindow(
     const redirectTo =
       Platform.OS === 'web' && typeof window !== 'undefined'
         ? `${window.location.origin}${window.location.pathname}`
-        : 'maliapp://auth-callback';
+        : NATIVE_OAUTH_REDIRECT;
 
     const { data, error } = await supabase.auth.signInWithOAuth({
       provider,
@@ -715,7 +1067,7 @@ export async function launchSocialOAuthWindow(
             finish({
               success: false,
               ok: false,
-              message: `تعذر إكمال مصادقة ${providerLabel}: ${errText}`,
+              message: `تعذر إكمال مصادقة ${providerLabel}. افتح طلب دخول جديداً أو استخدم البريد الإلكتروني.`,
             });
             return;
           }
@@ -774,13 +1126,41 @@ export async function launchSocialOAuthWindow(
       ok: false,
       message: `يرجى استخدام متصفح يدعم نوافذ المصادقة الآمنة (PKCE) لتسجيل الدخول عبر ${providerLabel}.`,
     };
-  } catch (e: any) {
+  } catch {
     return {
       success: false,
       ok: false,
-      message: `تعذر بدء مصادقة ${providerLabel}: ${e?.message || 'خطأ غير متوقع'}`,
+      message: `تعذر بدء مصادقة ${providerLabel}. تحقق من الاتصال وافتح طلب دخول جديداً.`,
     };
   }
+}
+
+function launchNativeSocialOAuth(provider: 'google' | 'facebook', config?: Partial<SupabaseConfig>): Promise<AuthResponse> {
+  if (provider !== 'google' && provider !== 'facebook') return Promise.resolve(nativeOAuthFailure('provider'));
+  const resolved = sanitizeConfig(config), key = `${provider}::${resolved.url}::${resolved.anonKey}`;
+  if (nativeOAuthAttempt) return nativeOAuthAttempt.key === key ? nativeOAuthAttempt.promise : Promise.resolve(nativeOAuthFailure('busy'));
+  let client: SupabaseClient;
+  try { client = getSharedSupabaseClient(config); } catch { return Promise.resolve(nativeOAuthFailure('unavailable')); }
+  const generation = ++nativeAuthGeneration, controller = new AbortController();
+  const promise = (async () => {
+    try {
+      await purgeLegacyInsecureStorage();
+      const { nativeOAuthBrowser } = await import('./nativeOAuthPlatform');
+      return await performNativeOAuth({ client, provider, supabaseUrl: resolved.url, storageKey: authStorageKey(resolved.url),
+        storage: getAuthTokenStorage(authStorageKey(resolved.url)), browser: nativeOAuthBrowser, signal: controller.signal,
+        isCurrent: () => nativeAuthGeneration === generation && sharedClient === client,
+        serialize: action => authOperations.run(action),
+        acceptVerified: async user => { const verified = mapSupabaseUserToAuthUser(user, provider); await saveLocalSessionSummary(verified); return verified; },
+      });
+    } catch { return nativeOAuthFailure('unavailable'); }
+  })().then(result => {
+    if (result.success && (controller.signal.aborted || generation !== nativeAuthGeneration || sharedClient !== client)) return nativeOAuthFailure('stale');
+    if (result.success && nativeOAuthAttempt?.controller === controller && !controller.signal.aborted && generation === nativeAuthGeneration) nativeOAuthAttempt.accepted = true;
+    return result;
+  }).finally(() => { if (nativeOAuthAttempt?.controller === controller) nativeOAuthAttempt = null; })
+    .then(result => result.success && (controller.signal.aborted || generation !== nativeAuthGeneration || sharedClient !== client) ? nativeOAuthFailure('stale') : result);
+  nativeOAuthAttempt = { controller, key, promise, accepted: false };
+  return promise;
 }
 
 export async function signInWithSocialProvider(
@@ -802,8 +1182,64 @@ export function getSupabaseOAuthRedirectUrl(
   const redirectTo =
     typeof window !== 'undefined' && window.location?.origin
       ? window.location.origin + window.location.pathname
-      : 'maliapp://auth-callback';
+      : NATIVE_OAUTH_REDIRECT;
   return `${baseUrl}/auth/v1/authorize?provider=${provider}&redirect_to=${encodeURIComponent(
     redirectTo
   )}`;
+}
+
+export function clearAuthSession(config?: Partial<SupabaseConfig>): Promise<void> {
+  cancelNativeOAuth();
+  return authOperations.run(() => clearAuthSessionImpl(config));
+}
+
+export function loginWithEmail(email: string, password: string, config?: Partial<SupabaseConfig>): Promise<AuthResponse> {
+  cancelNativeOAuth();
+  return authOperations.run(() => loginWithEmailImpl(email, password, config));
+}
+
+export function registerWithEmail(name: string, email: string, password: string, phone: string | undefined, config?: Partial<SupabaseConfig>): Promise<AuthResponse> {
+  cancelNativeOAuth();
+  return authOperations.run(() => registerWithEmailImpl(name, email, password, phone, config));
+}
+
+export function startOfflineGuestSession(): Promise<AuthUser> {
+  cancelNativeOAuth();
+  return authOperations.run(() => startOfflineGuestSessionImpl());
+}
+
+export function consumeOAuthRedirectIfPresent(config?: Partial<SupabaseConfig>): Promise<AuthUser | null> {
+  if (!oauthCallbackInFlight) {
+    oauthCallbackInFlight = authOperations.run(() => consumeOAuthRedirectImpl(config))
+      .finally(() => { oauthCallbackInFlight = null; });
+  }
+  return oauthCallbackInFlight;
+}
+
+/** Auth events never await Supabase calls inside the library callback. */
+export function subscribeToAuthIdentity(
+  callback: (user: AuthUser | null) => void,
+  config?: Partial<SupabaseConfig>
+): () => void {
+  const client = getSharedSupabaseClient(config);
+  let active = true;
+  let generation = 0;
+  const { data } = client.auth.onAuthStateChange((event, session) => {
+    const token = ++generation;
+    if (event === 'SIGNED_OUT') { if (nativeOAuthAttempt) cancelNativeOAuth(); callback(null); return; }
+    if (event !== 'SIGNED_IN' || !session?.user) return;
+    const expectedId = session.user.id;
+    const intentGeneration = nativeAuthGeneration;
+    const nativeOwner = nativeOAuthAttempt;
+    setTimeout(() => {
+      if (!active || token !== generation) return;
+      void client.auth.getUser().then(({ data: verified, error }) => {
+        if (active && token === generation && intentGeneration === nativeAuthGeneration && (!nativeOwner || nativeOwner.accepted)
+          && !error && verified.user?.id === expectedId) {
+          callback(mapSupabaseUserToAuthUser(verified.user));
+        }
+      });
+    }, 0);
+  });
+  return () => { active = false; generation++; data.subscription.unsubscribe(); };
 }

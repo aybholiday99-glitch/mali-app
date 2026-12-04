@@ -1,4 +1,10 @@
-import React, { useState } from 'react';
+import { PagedRows } from '../components/PagedRows';
+import { useFinancialSubmission, FinancialSaveNotice } from '../hooks/useFinancialSubmission';
+import { nextSubmissionKey } from '../services/submissionKey';
+import { financialPreview, parseFinancialInput } from '../utils/financialInput';
+import { financialDate } from '../services/financialDate';
+import { calculateOperatingExpensesLyd, isDebtTransaction } from '../services/financialEngine';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -7,30 +13,42 @@ import {
   TouchableOpacity,
   TextInput,
   Modal,
+  KeyboardAvoidingView,
+  Platform,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useMali } from '../context/MaliContext';
 import {
+  EXPENSE_CATEGORIES,
   INCOME_CATEGORIES,
   QUICK_EXPENSE_PURPOSES,
 } from '../data/initialData';
-import { Currency, PaymentMethodType } from '../types/mali';
+import { Currency, PaymentMethodType, Transaction } from '../types/mali';
 import { CalmDropdown, DropdownOption } from '../components/CalmDropdown';
+import {
+  ReceiptAttachmentField,
+  ReceiptInlineStrip,
+} from '../components/ReceiptImageAttachment';
 import {
   exportFileOrShare,
   formatMoney,
   generateTransactionsCsv,
   getPaymentMethodLabel,
 } from '../utils/exportHelper';
+import { useResponsiveLayout } from '../theme/responsive';
 
 export const ExpensesScreen: React.FC = () => {
+  const { isSmallPhone } = useResponsiveLayout();
+  const [submissionKey, setSubmissionKey] = useState(nextSubmissionKey);
   const {
     state,
     theme,
     addTransaction,
+    updateTransaction,
     deleteTransaction,
     updateCategoryBudget,
   } = useMali();
+
 
   const [subTab, setSubTab] = useState<'ledger' | 'budgets'>('ledger');
   const [typeFilter, setTypeFilter] = useState<
@@ -39,10 +57,13 @@ export const ExpensesScreen: React.FC = () => {
   const [methodFilter, setMethodFilter] = useState<'all' | 'cash' | 'bank'>(
     'all'
   );
+  const [monthFilter, setMonthFilter] = useState<'all' | 'current_month' | 'prev_month' | 'last_30_days'>('all');
   const [searchQuery, setSearchQuery] = useState('');
 
   // --- Fast & Concise Inline Expense State (القيمة المسحوبة + قائمة منسدلة للغرض + قائمة منسدلة للحساب) ---
   const [quickAmount, setQuickAmount] = useState('');
+  const quickAmountValue = parseFinancialInput(quickAmount);
+  const quickAmountPreview = financialPreview(quickAmountValue);
   const [quickPurposeKey, setQuickPurposeKey] = useState(
     QUICK_EXPENSE_PURPOSES[0].key
   );
@@ -50,9 +71,21 @@ export const ExpensesScreen: React.FC = () => {
   const [quickAccountId, setQuickAccountId] = useState(
     state.accounts[0]?.id || ''
   );
+  const [quickReceiptImages, setQuickReceiptImages] = useState<string[]>([]);
   const [quickSavedMessage, setQuickSavedMessage] = useState<string | null>(
     null
   );
+  const [exportStatusMessage, setExportStatusMessage] = useState<string | null>(null);
+  const [txToDelete, setTxToDelete] = useState<Transaction | null>(null);
+  const quickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const exportTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (quickTimerRef.current) clearTimeout(quickTimerRef.current);
+      if (exportTimerRef.current) clearTimeout(exportTimerRef.current);
+    };
+  }, []);
 
   // Secondary Modal for Income or Internal Transfer
   const [otherTxModal, setOtherTxModal] = useState(false);
@@ -65,102 +98,172 @@ export const ExpensesScreen: React.FC = () => {
     state.accounts[1]?.id || ''
   );
 
-  // Edit Budget Modal
+  // Edit / Create Budget Modal
   const [editingBudgetCat, setEditingBudgetCat] = useState<string | null>(null);
+  const [isNewBudgetModal, setIsNewBudgetModal] = useState(false);
   const [budgetLimitInput, setBudgetLimitInput] = useState('');
 
-  const accountMap = new Map(state.accounts.map((a) => [a.id, a]));
+  // Accounting-safe Edit Transaction Modal
+  const [editingTx, setEditingTx] = useState<Transaction | null>(null);
+  const [editTxTitle, setEditTxTitle] = useState('');
+  const [editTxAmount, setEditTxAmount] = useState('');
+  const [editTxCategory, setEditTxCategory] = useState('');
+  const [editTxAccountId, setEditTxAccountId] = useState('');
+  const [editTxPaymentMethod, setEditTxPaymentMethod] = useState<PaymentMethodType>('cash');
+  const [editTxNotes, setEditTxNotes] = useState('');
+  const [editTxReceipts, setEditTxReceipts] = useState<string[]>([]);
+
+  const { submit, saving, error: submissionError, reject, fieldRef } = useFinancialSubmission(() => {
+    setSubmissionKey(nextSubmissionKey()); setQuickAmount(''); setQuickCustomDetail(''); setQuickReceiptImages([]); setQuickSavedMessage(null);
+    setOtherTxModal(false); setTxTitle(''); setTxAmount(''); setEditingBudgetCat(null); setIsNewBudgetModal(false); setBudgetLimitInput('');
+    setEditingTx(null); setEditTxReceipts([]);
+    setQuickAccountId((prev) => prev || state.accounts[0]?.id || ''); setTxAccountId(''); setTxTargetAccountId(''); setSearchQuery('');
+  });
+
+  const accountMap = useMemo(() => new Map(state.accounts.map((a) => [a.id, a])), [state.accounts]);
   const selectedQuickAccount =
     accountMap.get(quickAccountId) || state.accounts[0];
 
   // Dropdown Options
-  const purposeDropdownOptions: DropdownOption[] = QUICK_EXPENSE_PURPOSES.map(
-    (p) => ({
-      value: p.key,
-      label: p.label,
-      icon: p.icon,
-      badgeColor: p.color,
-    })
+  const purposeDropdownOptions: DropdownOption[] = useMemo(
+    () =>
+      QUICK_EXPENSE_PURPOSES.map((p) => ({
+        value: p.key,
+        label: p.label,
+        icon: p.icon,
+        badgeColor: p.color,
+      })),
+    []
   );
 
-  const accountDropdownOptions: DropdownOption[] = state.accounts.map(
-    (acc) => ({
-      value: acc.id,
-      label: acc.name,
-      subLabel: `المتاح: ${formatMoney(acc.balance, acc.currency)} (${
-        acc.isCash ? 'نقدي كاش' : acc.bankName
-      })`,
-      icon: acc.isCash ? 'cash-outline' : 'card-outline',
-      badgeColor: acc.color,
-    })
+  const accountDropdownOptions: DropdownOption[] = useMemo(
+    () =>
+      state.accounts.map((acc) => ({
+        value: acc.id,
+        label: acc.name,
+        subLabel: `المتاح: ${formatMoney(acc.balance, acc.currency)} (${
+          acc.isCash ? 'نقدي كاش' : acc.bankName
+        })`,
+        icon: acc.isCash ? 'cash-outline' : 'card-outline',
+        badgeColor: acc.color,
+      })),
+    [state.accounts]
   );
 
-  const incomeCategoryOptions: DropdownOption[] = INCOME_CATEGORIES.map(
-    (c) => ({
-      value: c,
-      label: c,
-      icon: 'trending-up-outline',
-    })
+  const incomeCategoryOptions: DropdownOption[] = useMemo(
+    () =>
+      INCOME_CATEGORIES.map((c) => ({
+        value: c,
+        label: c,
+        icon: 'trending-up-outline',
+      })),
+    []
   );
 
-  // Totals (Expenses + Cheque Liquidation Fees, excluding USD deal commissions already netted in deal profit)
-  const totalExpensesLyd = state.transactions
-    .filter(
-      (t) =>
+  const allBudgetCategories = useMemo(
+    () => Array.from(new Set([...QUICK_EXPENSE_PURPOSES.map((p) => p.key), ...EXPENSE_CATEGORIES])),
+    []
+  );
+
+  const availableBudgetCategories = useMemo(() => {
+    const existing = new Set(state.budgets.map((b) => b.category));
+    const unused = allBudgetCategories.filter((cat) => !existing.has(cat));
+    return unused.length > 0 ? unused : allBudgetCategories;
+  }, [state.budgets, allBudgetCategories]);
+
+  // Totals (Operating expenses + Cheque Liquidation Fees, excluding debt issuances/repayments and USD deal commissions)
+  const totalExpensesLyd = useMemo(
+    () => calculateOperatingExpensesLyd(state.transactions),
+    [state.transactions]
+  );
+
+  const totalIncomeLyd = useMemo(
+    () =>
+      state.transactions
+        .filter(
+          (t) =>
+            (t.type === 'income' || t.type === 'deal_sell') &&
+            t.currency === 'LYD' &&
+            !isDebtTransaction(t)
+        )
+        .reduce((s, t) => s + t.amount, 0),
+    [state.transactions]
+  );
+
+  const todayIso = financialDate();
+  const currentMonthKey = todayIso.slice(0, 7);
+  const { prevMonthKey, thirtyDaysAgoIso } = useMemo(() => {
+    const [yr, mo, dy] = todayIso.split('-').map(Number);
+    const prevDate = new Date(Date.UTC(yr || 2026, (mo || 1) - 2, 1));
+    const prevKey = prevDate.toISOString().slice(0, 7);
+    const thirtyDate = new Date(Date.UTC(yr || 2026, (mo || 1) - 1, (dy || 1) - 30));
+    return { prevMonthKey: prevKey, thirtyDaysAgoIso: thirtyDate.toISOString().split('T')[0] };
+  }, [todayIso]);
+
+  const monthlySpentByCategory = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const t of state.transactions) {
+      if (
         (t.type === 'expense' || t.type === 'cheque_liquidation') &&
-        t.currency === 'LYD'
-    )
-    .reduce(
-      (s, t) =>
-        s +
-        (t.type === 'cheque_liquidation'
-          ? t.feeAmount || 0
-          : t.amount + (t.feeAmount || 0)),
-      0
-    );
+        t.currency === 'LYD' &&
+        t.date.slice(0, 7) === currentMonthKey
+      ) {
+        const val = t.type === 'cheque_liquidation' ? t.feeAmount || 0 : t.amount;
+        map.set(t.category, (map.get(t.category) || 0) + val);
+      }
+    }
+    return map;
+  }, [state.transactions, currentMonthKey]);
 
-  const totalIncomeLyd = state.transactions
-    .filter(
-      (t) =>
-        (t.type === 'income' || t.type === 'deal_sell') && t.currency === 'LYD'
-    )
-    .reduce((s, t) => s + t.amount, 0);
-
-  const filteredTransactions = state.transactions.filter((tx) => {
-    if (
-      typeFilter === 'expense' &&
-      tx.type !== 'expense' &&
-      tx.type !== 'cheque_liquidation'
-    ) {
-      return false;
-    }
-    if (typeFilter === 'income' && tx.type !== 'income') return false;
-    if (
-      typeFilter === 'deals' &&
-      tx.type !== 'deal_buy' &&
-      tx.type !== 'deal_sell' &&
-      tx.type !== 'deal_personal_take'
-    ) {
-      return false;
-    }
-    if (methodFilter === 'cash' && tx.paymentMethod !== 'cash') return false;
-    if (methodFilter === 'bank' && tx.paymentMethod === 'cash') return false;
-    if (searchQuery.trim()) {
-      const q = searchQuery.trim().toLowerCase();
-      return (
-        tx.title.toLowerCase().includes(q) ||
-        tx.category.toLowerCase().includes(q) ||
-        (tx.notes && tx.notes.toLowerCase().includes(q))
-      );
-    }
-    return true;
-  });
+  const filteredTransactions = useMemo(
+    () =>
+      state.transactions.filter((tx) => {
+        if (monthFilter === 'current_month' && tx.date.slice(0, 7) !== currentMonthKey) {
+          return false;
+        }
+        if (monthFilter === 'prev_month' && tx.date.slice(0, 7) !== prevMonthKey) {
+          return false;
+        }
+        if (monthFilter === 'last_30_days' && tx.date.slice(0, 10) < thirtyDaysAgoIso) {
+          return false;
+        }
+        if (
+          typeFilter === 'expense' &&
+          tx.type !== 'expense' &&
+          tx.type !== 'cheque_liquidation'
+        ) {
+          return false;
+        }
+        if (typeFilter === 'income' && tx.type !== 'income') return false;
+        if (
+          typeFilter === 'deals' &&
+          tx.type !== 'deal_buy' &&
+          tx.type !== 'deal_sell' &&
+          tx.type !== 'deal_personal_take'
+        ) {
+          return false;
+        }
+        if (methodFilter === 'cash' && tx.paymentMethod !== 'cash') return false;
+        if (methodFilter === 'bank' && tx.paymentMethod === 'cash') return false;
+        if (searchQuery.trim()) {
+          const q = searchQuery.trim().toLowerCase();
+          return (
+            tx.title.toLowerCase().includes(q) ||
+            tx.category.toLowerCase().includes(q) ||
+            (tx.notes && tx.notes.toLowerCase().includes(q))
+          );
+        }
+        return true;
+      }),
+    [state.transactions, monthFilter, currentMonthKey, prevMonthKey, thirtyDaysAgoIso, typeFilter, methodFilter, searchQuery]
+  );
 
   // 1-Tap Save Quick Expense
-  const handleQuickExpenseSubmit = () => {
-    const amt = parseFloat(quickAmount) || 0;
+  const handleQuickExpenseSubmit = async () => {
+    const amt = quickAmountValue;
     const acc = selectedQuickAccount;
-    if (amt <= 0 || !acc) return;
+    if (amt === null || amt <= 0) return reject('أدخل مبلغ مصروف صحيحاً أكبر من صفر.', 'quickAmount');
+    if (!acc) return reject('اختر حساباً موجوداً لخصم المصروف.');
 
     const purposeObj =
       QUICK_EXPENSE_PURPOSES.find((p) => p.key === quickPurposeKey) ||
@@ -173,7 +276,8 @@ export const ExpensesScreen: React.FC = () => {
 
     const method: PaymentMethodType = acc.isCash ? 'cash' : 'card';
 
-    addTransaction({
+    if (!await submit(() => addTransaction({
+      idempotencyKey: submissionKey + ":addTransaction",
       title: finalTitle,
       type: 'expense',
       amount: amt,
@@ -181,24 +285,29 @@ export const ExpensesScreen: React.FC = () => {
       category: purposeObj.key,
       accountId: acc.id,
       paymentMethod: method,
+      receiptImages: quickReceiptImages.length > 0 ? quickReceiptImages : undefined,
       notes: detail ? `الغرض: ${detail} — سحب من ${acc.name}` : undefined,
-    });
+    }))) return;
+    setSubmissionKey(nextSubmissionKey());
 
     setQuickAmount('');
     setQuickCustomDetail('');
+    setQuickReceiptImages([]);
     setQuickSavedMessage(
       `✓ تم خصم ${formatMoney(amt, acc.currency)} لغرض (${
         detail || purposeObj.shortLabel
       }) من حساب «${acc.name}»`
     );
-    setTimeout(() => {
+    if (quickTimerRef.current) clearTimeout(quickTimerRef.current);
+    quickTimerRef.current = setTimeout(() => {
       setQuickSavedMessage(null);
     }, 4500);
   };
 
-  const handleSaveOtherTransaction = () => {
-    const amt = parseFloat(txAmount) || 0;
-    if (amt <= 0 || !txAccountId) return;
+  const handleSaveOtherTransaction = async () => {
+    const amt = parseFinancialInput(txAmount);
+    if (amt === null || amt <= 0) return reject('أدخل مبلغ حركة صحيحاً أكبر من صفر.', 'txAmount');
+    if (!txAccountId) return reject('اختر حساباً موجوداً للحركة المالية.');
     const selectedAcc = accountMap.get(txAccountId);
     const currency: Currency = selectedAcc?.currency || 'LYD';
 
@@ -209,11 +318,12 @@ export const ExpensesScreen: React.FC = () => {
         targetAcc.id === txAccountId ||
         targetAcc.currency !== currency
       ) {
-        return;
+        return reject('اختر حساباً مستلماً مختلفاً وبالعملة نفسها.');
       }
     }
 
-    addTransaction({
+    if (!await submit(() => addTransaction({
+      idempotencyKey: submissionKey + ":addTransaction",
       title:
         txTitle.trim() ||
         (txType === 'income'
@@ -226,11 +336,48 @@ export const ExpensesScreen: React.FC = () => {
       accountId: txAccountId,
       targetAccountId: txType === 'transfer' ? txTargetAccountId : undefined,
       paymentMethod: selectedAcc?.isCash ? 'cash' : 'transfer',
-    });
+    }))) return;
+    setSubmissionKey(nextSubmissionKey());
 
     setTxTitle('');
     setTxAmount('');
     setOtherTxModal(false);
+  };
+
+  const openEditTxModal = (tx: Transaction) => {
+    setEditingTx(tx);
+    setEditTxTitle(tx.title);
+    setEditTxAmount(String(tx.amount));
+    setEditTxCategory(tx.category);
+    setEditTxAccountId(tx.accountId);
+    setEditTxPaymentMethod(tx.paymentMethod);
+    setEditTxNotes(tx.notes || '');
+    setEditTxReceipts(tx.receiptImages || []);
+  };
+
+  const handleSaveEditTx = async () => {
+    if (!editingTx) return;
+    if (!editTxTitle.trim()) return reject('أدخل وصف الحركة قبل الحفظ.', 'editTxTitle');
+    const isStandaloneCashflow = editingTx.type === 'expense' || editingTx.type === 'income';
+    let parsedAmt: number | undefined;
+    if (isStandaloneCashflow) {
+      const nextAmt = parseFinancialInput(editTxAmount);
+      if (nextAmt === null || nextAmt <= 0) {
+        return reject('أدخل مبلغاً صحيحاً أكبر من صفر.', 'editTxAmount');
+      }
+      parsedAmt = nextAmt;
+    }
+    const ok = await submit(() => updateTransaction({
+      txId: editingTx.id,
+      title: editTxTitle.trim(),
+      category: isStandaloneCashflow ? editTxCategory : undefined,
+      amount: parsedAmt,
+      accountId: isStandaloneCashflow ? editTxAccountId : undefined,
+      paymentMethod: editingTx.type === 'cheque_liquidation' ? undefined : editTxPaymentMethod,
+      notes: editTxNotes.trim(),
+      receiptImages: editTxReceipts,
+    }));
+    if (ok) setEditingTx(null);
   };
 
   return (
@@ -238,6 +385,24 @@ export const ExpensesScreen: React.FC = () => {
       style={[styles.container, { backgroundColor: theme.bg }]}
       contentContainerStyle={styles.content}
     >
+      <FinancialSaveNotice error={submissionError} />
+      {exportStatusMessage ? (
+        <View
+          style={{
+            marginBottom: 12,
+            paddingVertical: 10,
+            paddingHorizontal: 14,
+            borderRadius: 12,
+            borderWidth: 1,
+            borderColor: theme.primary,
+            backgroundColor: theme.primarySoft,
+          }}
+        >
+          <Text style={{ color: theme.primary, fontSize: 13, fontWeight: '600', textAlign: 'right' }}>
+            {exportStatusMessage}
+          </Text>
+        </View>
+      ) : null}
       {/* ================================================================
           1. FAST & CONCISE EXPENSE CARD (إضافة مصروف سريعة بقوائم منسدلة غير مزدحمة)
          ================================================================ */}
@@ -281,7 +446,7 @@ export const ExpensesScreen: React.FC = () => {
         <Text style={[styles.fieldLabel, { color: theme.textSecondary }]}>
           1. القيمة المسحوبة ({selectedQuickAccount?.currency || 'LYD'})
         </Text>
-        <TextInput
+        <TextInput accessibilityLabel="قيمة المصروف السريع" ref={fieldRef('quickAmount')} editable={!saving}
           style={[
             styles.amountInput,
             {
@@ -289,6 +454,7 @@ export const ExpensesScreen: React.FC = () => {
               borderColor: quickAmount ? theme.primary : theme.border,
               color: theme.text,
             },
+            styles.touchTarget,
           ]}
           keyboardType="numeric"
           value={quickAmount}
@@ -298,9 +464,9 @@ export const ExpensesScreen: React.FC = () => {
         />
 
         {/* 2. الغرض + 3. الحساب في قوائم منسدلة متناسقة */}
-        <View style={styles.twoColRow}>
+        <View style={[styles.twoColRow, isSmallPhone && { flexDirection: 'column' }]}>
           <View style={{ flex: 1 }}>
-            <CalmDropdown
+            <CalmDropdown disabled={saving}
               label="2. لأي غرض؟"
               value={quickPurposeKey}
               options={purposeDropdownOptions}
@@ -309,7 +475,7 @@ export const ExpensesScreen: React.FC = () => {
           </View>
 
           <View style={{ flex: 1 }}>
-            <CalmDropdown
+            <CalmDropdown disabled={saving}
               label="3. سُحبت من أي حساب؟"
               value={selectedQuickAccount?.id || ''}
               options={accountDropdownOptions}
@@ -319,7 +485,7 @@ export const ExpensesScreen: React.FC = () => {
         </View>
 
         {/* تفصيل اختياري */}
-        <TextInput
+        <TextInput accessibilityLabel="ملاحظات المصروف السريع" ref={fieldRef('quickCustomDetail')} editable={!saving}
           style={[
             styles.noteInput,
             {
@@ -328,11 +494,19 @@ export const ExpensesScreen: React.FC = () => {
               color: theme.text,
               marginTop: 6,
             },
+            styles.touchTarget,
           ]}
           value={quickCustomDetail}
           onChangeText={setQuickCustomDetail}
           placeholder="ملاحظة اختيارية (مثلاً: غداء، بنزين، قميص)..."
           placeholderTextColor={theme.textMuted}
+        />
+
+        <ReceiptAttachmentField
+          label="إرفاق صورة فاتورة / إيصال (اختياري):"
+          images={quickReceiptImages}
+          onChange={setQuickReceiptImages}
+          accentColor={theme.primary}
         />
 
         {/* Confirmation Banner if just saved */}
@@ -346,28 +520,29 @@ export const ExpensesScreen: React.FC = () => {
               },
             ]}
           >
-            <Text style={[styles.savedFeedbackText, { color: theme.success }]}>
+            <Text accessibilityLiveRegion="polite" style={[styles.savedFeedbackText, { color: theme.success }]}>
               {quickSavedMessage}
             </Text>
           </View>
         ) : null}
 
         {/* Submit Button */}
-        <TouchableOpacity
+        <TouchableOpacity accessibilityRole="button" accessibilityState={{ disabled: saving }} disabled={saving}
           style={[
             styles.submitQuickBtn,
             {
               backgroundColor:
-                parseFloat(quickAmount) > 0 ? theme.primary : theme.textMuted,
+                quickAmountPreview > 0 ? theme.primary : theme.textMuted,
             },
+            styles.touchTarget,
           ]}
           onPress={handleQuickExpenseSubmit}
         >
           <Ionicons name="checkmark-circle" size={18} color="#FFFFFF" />
           <Text style={styles.submitQuickBtnText} numberOfLines={1}>
-            {parseFloat(quickAmount) > 0
+            {quickAmountPreview > 0
               ? `سحب ${formatMoney(
-                  parseFloat(quickAmount),
+                  quickAmountPreview,
                   selectedQuickAccount?.currency || 'LYD'
                 )} (${quickCustomDetail.trim() || quickPurposeKey}) من ${
                   selectedQuickAccount?.name || ''
@@ -379,10 +554,11 @@ export const ExpensesScreen: React.FC = () => {
 
       {/* Secondary Action Bar: Record Income / Transfer / Export */}
       <View style={styles.secondaryActionRow}>
-        <TouchableOpacity
+        <TouchableOpacity accessibilityRole="button" accessibilityState={{ disabled: saving }} disabled={saving}
           style={[
             styles.secondaryActionBtn,
             { backgroundColor: theme.card, borderColor: theme.border },
+            styles.touchTarget,
           ]}
           onPress={() => {
             const firstAcc = state.accounts[0];
@@ -404,14 +580,20 @@ export const ExpensesScreen: React.FC = () => {
           </Text>
         </TouchableOpacity>
 
-        <TouchableOpacity
+        <TouchableOpacity accessibilityRole="button" accessibilityState={{ disabled: saving }} disabled={saving}
           style={[
             styles.exportBtn,
             { backgroundColor: theme.blueSoft, borderColor: theme.blue },
+            styles.touchTarget,
           ]}
-          onPress={() => {
+          onPress={async () => {
             const csv = generateTransactionsCsv(state);
-            exportFileOrShare('كشف_الحركات_والمصاريف_مالي.csv', csv);
+            const ok = await exportFileOrShare('كشف_الحركات_والمصاريف_مالي.csv', csv);
+            if (exportTimerRef.current) clearTimeout(exportTimerRef.current);
+            setExportStatusMessage(
+              ok ? 'تم تجهيز ومشاركة كشف الحركات والمصاريف بنجاح.' : 'تعذر تصدير سجل الحركات أو أُلغيت العملية.'
+            );
+            exportTimerRef.current = setTimeout(() => setExportStatusMessage(null), 4000);
           }}
         >
           <Ionicons name="download-outline" size={17} color={theme.blue} />
@@ -458,13 +640,13 @@ export const ExpensesScreen: React.FC = () => {
       </View>
 
       {/* Sub-navigation: Ledger vs Monthly Budgets */}
-      <View
+      <View accessibilityRole="tablist" accessibilityLabel="سجل المصروفات والميزانيات"
         style={[
           styles.subTabs,
           { backgroundColor: theme.cardAlt, borderColor: theme.border },
         ]}
       >
-        <TouchableOpacity
+        <TouchableOpacity aria-selected={subTab === 'ledger'} accessibilityRole="tab" accessibilityState={{ disabled: saving, selected: subTab === 'ledger' }} disabled={saving}
           style={[
             styles.subTab,
             subTab === 'ledger' && {
@@ -474,6 +656,7 @@ export const ExpensesScreen: React.FC = () => {
               shadowRadius: 4,
               elevation: 1,
             },
+            styles.touchTarget,
           ]}
           onPress={() => setSubTab('ledger')}
         >
@@ -496,7 +679,7 @@ export const ExpensesScreen: React.FC = () => {
           </Text>
         </TouchableOpacity>
 
-        <TouchableOpacity
+        <TouchableOpacity aria-selected={subTab === 'budgets'} accessibilityRole="tab" accessibilityState={{ disabled: saving, selected: subTab === 'budgets' }} disabled={saving}
           style={[
             styles.subTab,
             subTab === 'budgets' && {
@@ -506,6 +689,7 @@ export const ExpensesScreen: React.FC = () => {
               shadowRadius: 4,
               elevation: 1,
             },
+            styles.touchTarget,
           ]}
           onPress={() => setSubTab('budgets')}
         >
@@ -544,8 +728,8 @@ export const ExpensesScreen: React.FC = () => {
                 size={16}
                 color={theme.textMuted}
               />
-              <TextInput
-                style={[styles.searchInput, { color: theme.text }]}
+              <TextInput accessibilityLabel="البحث عن حركة بالغرض أو الحساب" ref={fieldRef('searchQuery')} role="searchbox" editable={!saving}
+                style={[styles.searchInput, { color: theme.text }, styles.touchTarget]}
                 value={searchQuery}
                 onChangeText={setSearchQuery}
                 placeholder="بحث بالغرض أو الحساب..."
@@ -554,7 +738,7 @@ export const ExpensesScreen: React.FC = () => {
             </View>
 
             <View style={styles.twoColRow}>
-              <CalmDropdown
+              <CalmDropdown disabled={saving} label="تصفية نوع الحركة"
                 compact
                 value={typeFilter}
                 options={[
@@ -582,7 +766,7 @@ export const ExpensesScreen: React.FC = () => {
                 onSelect={(v) => setTypeFilter(v as any)}
               />
 
-              <CalmDropdown
+              <CalmDropdown disabled={saving} label="تصفية طريقة الدفع"
                 compact
                 value={methodFilter}
                 options={[
@@ -605,10 +789,68 @@ export const ExpensesScreen: React.FC = () => {
                 onSelect={(v) => setMethodFilter(v as any)}
               />
             </View>
+
+            <CalmDropdown disabled={saving} label="تصفية الفترة الزمنية"
+              compact
+              value={monthFilter}
+              options={[
+                {
+                  value: 'all',
+                  label: 'الفترة: كل الشهور',
+                  icon: 'calendar-outline',
+                },
+                {
+                  value: 'current_month',
+                  label: `الشهر الحالي (${currentMonthKey})`,
+                  icon: 'today-outline',
+                },
+                {
+                  value: 'prev_month',
+                  label: `الشهر الماضي (${prevMonthKey})`,
+                  icon: 'time-outline',
+                },
+                {
+                  value: 'last_30_days',
+                  label: 'آخر 30 يوماً',
+                  icon: 'calendar-number-outline',
+                },
+              ]}
+              onSelect={(v) => setMonthFilter(v as any)}
+            />
           </View>
 
           {/* Transactions Cards */}
-          {filteredTransactions.map((tx) => {
+          {filteredTransactions.length === 0 ? (
+            <View
+              style={[
+                styles.txCard,
+                { backgroundColor: theme.card, borderColor: theme.border, alignItems: 'center', paddingVertical: 24, gap: 10 },
+              ]}
+            >
+              <Ionicons name="receipt-outline" size={30} color={theme.textMuted} />
+              <Text style={[styles.txNotes, { color: theme.textMuted, textAlign: 'center', fontSize: 13 }]}>
+                {state.transactions.length === 0
+                  ? 'لا توجد حركات مالية مسجلة بعد'
+                  : 'لا توجد حركات مطابقة للفلاتر الحالية'}
+              </Text>
+              {(searchQuery || typeFilter !== 'all' || methodFilter !== 'all' || monthFilter !== 'all') && (
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  accessibilityLabel="إعادة ضبط فلاتر الحركات"
+                  style={[styles.saveBtn, { backgroundColor: theme.primary }, styles.touchTarget]}
+                  onPress={() => {
+                    setSearchQuery('');
+                    setTypeFilter('all');
+                    setMethodFilter('all');
+                    setMonthFilter('all');
+                  }}
+                >
+                  <Text style={styles.saveBtnText}>إعادة ضبط الفلاتر</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+          ) : (
+          <PagedRows items={filteredTransactions} label="سجل الحركات" disabled={saving} resetKey={JSON.stringify([typeFilter, methodFilter, monthFilter, searchQuery])}>{(tx) => {
             const acc = accountMap.get(tx.accountId);
             const isPositive =
               tx.type === 'income' ||
@@ -713,6 +955,17 @@ export const ExpensesScreen: React.FC = () => {
                   </View>
                 </View>
 
+                {tx.receiptImages && tx.receiptImages.length > 0 && (
+                  <View style={{ marginBottom: 8 }}>
+                    <ReceiptInlineStrip
+                      images={tx.receiptImages}
+                      title={tx.title}
+                      compactLabel="إيصال"
+                      accentColor={theme.primary}
+                    />
+                  </View>
+                )}
+
                 <View
                   style={[styles.txFooter, { borderTopColor: theme.border }]}
                 >
@@ -721,55 +974,115 @@ export const ExpensesScreen: React.FC = () => {
                   >
                     {tx.notes || `حركة مسجلة على ${acc?.name || 'الحساب'}`}
                   </Text>
-                  <TouchableOpacity
-                    style={[
-                      styles.deleteSmallBtn,
-                      { backgroundColor: theme.dangerSoft },
-                    ]}
-                    onPress={() => deleteTransaction(tx.id)}
-                  >
-                    <Ionicons
-                      name="trash-outline"
-                      size={13}
-                      color={theme.danger}
-                    />
-                    <Text
-                      style={{
-                        color: theme.danger,
-                        fontSize: 10,
-                        fontWeight: '600',
-                      }}
+                  <View style={{ flexDirection: 'row-reverse', alignItems: 'center', gap: 6 }}>
+                    {!tx.debtId && !tx.dealId && !tx.installmentId && !tx.saleId && (
+                      <TouchableOpacity
+                        accessibilityRole="button"
+                        accessibilityState={{ disabled: saving }}
+                        accessibilityLabel={`تعديل حركة ${tx.title}`}
+                        disabled={saving}
+                        style={[
+                          styles.deleteSmallBtn,
+                          { backgroundColor: theme.primarySoft },
+                          styles.touchTarget,
+                        ]}
+                        onPress={() => openEditTxModal(tx)}
+                      >
+                        <Ionicons
+                          name="create-outline"
+                          size={13}
+                          color={theme.primary}
+                        />
+                        <Text
+                          style={{
+                            color: theme.primary,
+                            fontSize: 10,
+                            fontWeight: '600',
+                          }}
+                        >
+                          تعديل
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+                    <TouchableOpacity accessibilityRole="button" accessibilityState={{ disabled: saving }} accessibilityLabel={`حذف حركة ${tx.title}`} disabled={saving}
+                      style={[
+                        styles.deleteSmallBtn,
+                        { backgroundColor: theme.dangerSoft },
+                        styles.touchTarget,
+                      ]}
+                      onPress={() => setTxToDelete(tx)}
                     >
-                      حذف واسترجاع الرصيد
-                    </Text>
-                  </TouchableOpacity>
+                      <Ionicons
+                        name="trash-outline"
+                        size={13}
+                        color={theme.danger}
+                      />
+                      <Text
+                        style={{
+                          color: theme.danger,
+                          fontSize: 10,
+                          fontWeight: '600',
+                        }}
+                      >
+                        حذف واسترجاع الرصيد
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
                 </View>
               </View>
             );
-          })}
+          }}</PagedRows>
+          )}
         </>
       ) : (
         /* Budgets & Categories Analytics View */
         <View>
-          <Text style={[styles.budgetIntro, { color: theme.textSecondary }]}>
-            تتبع مصاريفك الشهرية حسب كل غرض (أكل، ملابس، سيارة، منزل...) مقارنة بالسقف الشهري:
-          </Text>
-          {state.budgets.map((b) => {
-            const spentLyd = state.transactions
-              .filter(
-                (t) =>
-                  (t.type === 'expense' || t.type === 'cheque_liquidation') &&
-                  t.category === b.category &&
-                  t.currency === 'LYD'
-              )
-              .reduce(
-                (s, t) =>
-                  s +
-                  (t.type === 'cheque_liquidation'
-                    ? t.feeAmount || 0
-                    : t.amount),
-                0
-              );
+          <View style={[styles.secondaryActionRow, { marginBottom: 10, alignItems: 'center', justifyContent: 'space-between' }]}>
+            <Text style={[styles.budgetIntro, { color: theme.textSecondary, flex: 1, marginBottom: 0 }]}>
+              تتبع مصاريفك الشهرية حسب كل غرض (أكل، ملابس، سيارة، منزل...) مقارنة بالسقف الشهري:
+            </Text>
+            <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityLabel="إضافة ميزانية شهرية جديدة"
+              accessibilityState={{ disabled: saving }}
+              disabled={saving}
+              style={[styles.saveBtn, { backgroundColor: theme.primary }, styles.touchTarget]}
+              onPress={() => {
+                setIsNewBudgetModal(true);
+                setEditingBudgetCat(availableBudgetCategories[0] || EXPENSE_CATEGORIES[0]);
+                setBudgetLimitInput('');
+              }}
+            >
+              <Text style={styles.saveBtnText}>+ إضافة ميزانية</Text>
+            </TouchableOpacity>
+          </View>
+          {state.budgets.length === 0 ? (
+            <View
+              style={[
+                styles.budgetCard,
+                { backgroundColor: theme.card, borderColor: theme.border, alignItems: 'center', paddingVertical: 24, gap: 10 },
+              ]}
+            >
+              <Ionicons name="pie-chart-outline" size={30} color={theme.textMuted} />
+              <Text style={[styles.txNotes, { color: theme.textMuted, textAlign: 'center', fontSize: 13 }]}>
+                لم تحدد ميزانيات شهرية بعد لمراقبة سقوف المصاريف
+              </Text>
+              <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel="إضافة أول ميزانية شهرية"
+                style={[styles.saveBtn, { backgroundColor: theme.primary }, styles.touchTarget]}
+                onPress={() => {
+                  setIsNewBudgetModal(true);
+                  setEditingBudgetCat(availableBudgetCategories[0] || EXPENSE_CATEGORIES[0]);
+                  setBudgetLimitInput('');
+                }}
+              >
+                <Text style={styles.saveBtnText}>إضافة أول ميزانية شهرية</Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+          <PagedRows items={state.budgets} label="الميزانيات" disabled={saving}>{(b) => {
+            const spentLyd = monthlySpentByCategory.get(b.category) || 0;
 
             const pct =
               b.monthlyLimitLyd > 0
@@ -803,13 +1116,14 @@ export const ExpensesScreen: React.FC = () => {
                       {b.category}
                     </Text>
                   </View>
-                  <TouchableOpacity
+                  <TouchableOpacity accessibilityRole="button" accessibilityState={{ disabled: saving }} disabled={saving}
                     style={[
                       styles.editBudgetBtn,
                       {
                         backgroundColor: theme.blueSoft,
                         borderColor: theme.blue,
                       },
+                      styles.touchTarget,
                     ]}
                     onPress={() => {
                       setEditingBudgetCat(b.category);
@@ -863,7 +1177,8 @@ export const ExpensesScreen: React.FC = () => {
                 </View>
               </View>
             );
-          })}
+          }}</PagedRows>
+          )}
         </View>
       )}
 
@@ -874,7 +1189,8 @@ export const ExpensesScreen: React.FC = () => {
         animationType="fade"
         onRequestClose={() => setOtherTxModal(false)}
       >
-        <View
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={[styles.modalBackdrop, { backgroundColor: theme.overlay }]}
         >
           <View
@@ -883,11 +1199,13 @@ export const ExpensesScreen: React.FC = () => {
               { backgroundColor: theme.card, borderColor: theme.border },
             ]}
           >
-            <Text style={[styles.modalTitle, { color: theme.text }]}>
-              تسجيل إيراد وارد أو تحويل بين حساباتك
-            </Text>
+            <ScrollView showsVerticalScrollIndicator={false}>
+              <FinancialSaveNotice error={submissionError} />
+              <Text accessibilityRole="header" style={[styles.modalTitle, { color: theme.text }]}>
+                تسجيل إيراد وارد أو تحويل بين حساباتك
+              </Text>
 
-            <CalmDropdown
+            <CalmDropdown disabled={saving}
               label="نوع العملية:"
               value={txType}
               options={[
@@ -916,7 +1234,7 @@ export const ExpensesScreen: React.FC = () => {
               }}
             />
 
-            <CalmDropdown
+            <CalmDropdown disabled={saving}
               label={
                 txType === 'transfer' ? 'من الحساب المصدر:' : 'إيداع في حساب:'
               }
@@ -941,7 +1259,7 @@ export const ExpensesScreen: React.FC = () => {
             />
 
             {txType === 'transfer' ? (
-              <CalmDropdown
+              <CalmDropdown disabled={saving}
                 label="إلى الحساب المستلم (نفس العملة):"
                 value={txTargetAccountId}
                 options={accountDropdownOptions.filter((a) => {
@@ -955,7 +1273,7 @@ export const ExpensesScreen: React.FC = () => {
                 onSelect={setTxTargetAccountId}
               />
             ) : (
-              <CalmDropdown
+              <CalmDropdown disabled={saving}
                 label="نوع الإيراد:"
                 value={txCategory}
                 options={incomeCategoryOptions}
@@ -966,7 +1284,7 @@ export const ExpensesScreen: React.FC = () => {
             <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
               المبلغ
             </Text>
-            <TextInput
+            <TextInput accessibilityLabel="مبلغ الحركة المالية" ref={fieldRef('txAmount')} editable={!saving}
               style={[
                 styles.input,
                 {
@@ -974,6 +1292,7 @@ export const ExpensesScreen: React.FC = () => {
                   borderColor: theme.border,
                   color: theme.text,
                 },
+                styles.touchTarget,
               ]}
               keyboardType="numeric"
               value={txAmount}
@@ -985,7 +1304,7 @@ export const ExpensesScreen: React.FC = () => {
             <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
               ملاحظة مختصرة (اختياري)
             </Text>
-            <TextInput
+            <TextInput accessibilityLabel="عنوان الحركة المالية" ref={fieldRef('txTitle')} editable={!saving}
               style={[
                 styles.input,
                 {
@@ -993,6 +1312,7 @@ export const ExpensesScreen: React.FC = () => {
                   borderColor: theme.border,
                   color: theme.text,
                 },
+                styles.touchTarget,
               ]}
               value={txTitle}
               onChangeText={setTxTitle}
@@ -1001,13 +1321,14 @@ export const ExpensesScreen: React.FC = () => {
             />
 
             <View style={styles.modalActions}>
-              <TouchableOpacity
+              <TouchableOpacity accessibilityRole="button" accessibilityState={{ disabled: saving }} disabled={saving}
                 style={[
                   styles.cancelBtn,
                   {
                     backgroundColor: theme.cardAlt,
                     borderColor: theme.border,
                   },
+                  styles.touchTarget,
                 ]}
                 onPress={() => setOtherTxModal(false)}
               >
@@ -1020,25 +1341,30 @@ export const ExpensesScreen: React.FC = () => {
                   إلغاء
                 </Text>
               </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.saveBtn, { backgroundColor: theme.primary }]}
+              <TouchableOpacity accessibilityRole="button" accessibilityState={{ disabled: saving }} disabled={saving}
+                style={[styles.saveBtn, { backgroundColor: theme.primary }, styles.touchTarget]}
                 onPress={handleSaveOtherTransaction}
               >
                 <Text style={styles.saveBtnText}>حفظ العملية</Text>
               </TouchableOpacity>
             </View>
+            </ScrollView>
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
 
-      {/* Modal 2: Edit Monthly Budget Limit */}
+      {/* Modal 2: Edit or Add Monthly Budget Limit */}
       <Modal
         visible={Boolean(editingBudgetCat)}
         transparent
         animationType="fade"
-        onRequestClose={() => setEditingBudgetCat(null)}
+        onRequestClose={() => {
+          setEditingBudgetCat(null);
+          setIsNewBudgetModal(false);
+        }}
       >
-        <View
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={[styles.modalBackdrop, { backgroundColor: theme.overlay }]}
         >
           <View
@@ -1047,13 +1373,30 @@ export const ExpensesScreen: React.FC = () => {
               { backgroundColor: theme.card, borderColor: theme.border },
             ]}
           >
-            <Text style={[styles.modalTitle, { color: theme.text }]}>
-              تحديد السقف الشهري لغرض: {editingBudgetCat}
-            </Text>
+            <ScrollView showsVerticalScrollIndicator={false}>
+              <FinancialSaveNotice error={submissionError} />
+              <Text accessibilityRole="header" style={[styles.modalTitle, { color: theme.text }]}>
+                {isNewBudgetModal
+                  ? 'إضافة ميزانية شهرية جديدة'
+                  : `تحديد السقف الشهري لغرض: ${editingBudgetCat}`}
+              </Text>
+              {isNewBudgetModal && editingBudgetCat && (
+                <CalmDropdown
+                  disabled={saving}
+                  label="اختر الفئة / الغرض:"
+                  value={editingBudgetCat}
+                  options={availableBudgetCategories.map((cat) => ({
+                    value: cat,
+                    label: cat,
+                    icon: 'pricetag-outline',
+                  }))}
+                  onSelect={(val) => setEditingBudgetCat(val)}
+                />
+              )}
             <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
               الميزانية الشهرية بالدينار الليبي
             </Text>
-            <TextInput
+            <TextInput accessibilityLabel="حد الميزانية الشهري بالدينار" ref={fieldRef('budgetLimitInput')} editable={!saving}
               style={[
                 styles.input,
                 {
@@ -1061,21 +1404,26 @@ export const ExpensesScreen: React.FC = () => {
                   borderColor: theme.border,
                   color: theme.text,
                 },
+                styles.touchTarget,
               ]}
               keyboardType="numeric"
               value={budgetLimitInput}
               onChangeText={setBudgetLimitInput}
             />
             <View style={styles.modalActions}>
-              <TouchableOpacity
+              <TouchableOpacity accessibilityRole="button" accessibilityState={{ disabled: saving }} disabled={saving}
                 style={[
                   styles.cancelBtn,
                   {
                     backgroundColor: theme.cardAlt,
                     borderColor: theme.border,
                   },
+                  styles.touchTarget,
                 ]}
-                onPress={() => setEditingBudgetCat(null)}
+                onPress={() => {
+                  setEditingBudgetCat(null);
+                  setIsNewBudgetModal(false);
+                }}
               >
                 <Text
                   style={[
@@ -1086,29 +1434,254 @@ export const ExpensesScreen: React.FC = () => {
                   إلغاء
                 </Text>
               </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.saveBtn, { backgroundColor: theme.primary }]}
-                onPress={() => {
+              <TouchableOpacity accessibilityRole="button" accessibilityState={{ disabled: saving }} disabled={saving}
+                style={[styles.saveBtn, { backgroundColor: theme.primary }, styles.touchTarget]}
+                onPress={async () => {
                   if (editingBudgetCat) {
-                    const val = parseFloat(budgetLimitInput);
-                    if (Number.isFinite(val) && val >= 0) {
-                      updateCategoryBudget(editingBudgetCat, val);
-                    }
+                    const val = parseFinancialInput(budgetLimitInput);
+                    if (val === null || val < 0) return reject('أدخل حد ميزانية صحيحاً لا يقل عن صفر.', 'budgetLimitInput');
+                    if (!await submit(() => updateCategoryBudget(editingBudgetCat, val))) return;
                     setEditingBudgetCat(null);
+                    setIsNewBudgetModal(false);
                   }
                 }}
               >
                 <Text style={styles.saveBtnText}>حفظ الميزانية</Text>
               </TouchableOpacity>
             </View>
+            </ScrollView>
           </View>
-        </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Modal 3: Confirm Transaction Deletion */}
+      <Modal
+        visible={Boolean(txToDelete)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setTxToDelete(null)}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={[styles.modalBackdrop, { backgroundColor: theme.overlay }]}
+        >
+          <View
+            style={[
+              styles.modalCard,
+              { backgroundColor: theme.card, borderColor: theme.border },
+            ]}
+          >
+            <Text accessibilityRole="header" style={[styles.modalTitle, { color: theme.danger }]}>
+              تأكيد حذف الحركة المالية
+            </Text>
+            <Text style={{ fontSize: 13, textAlign: 'right', color: theme.textSecondary, marginBottom: 10 }}>
+              {txToDelete
+                ? `هل تريد حذف "${txToDelete.title}" بقيمة ${formatMoney(txToDelete.amount, txToDelete.currency)} واسترجاع أثرها على الحساب؟`
+                : ''}
+            </Text>
+            <View style={styles.modalActions}>
+              <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel="إلغاء حذف الحركة"
+                accessibilityState={{ disabled: saving }}
+                disabled={saving}
+                style={[
+                  styles.cancelBtn,
+                  { backgroundColor: theme.cardAlt, borderColor: theme.border },
+                  styles.touchTarget,
+                ]}
+                onPress={() => setTxToDelete(null)}
+              >
+                <Text style={[styles.cancelBtnText, { color: theme.textSecondary }]}>إلغاء</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel="تأكيد حذف الحركة واسترجاع الرصيد"
+                accessibilityState={{ disabled: saving }}
+                disabled={saving}
+                style={[styles.saveBtn, { backgroundColor: theme.danger }, styles.touchTarget]}
+                onPress={async () => {
+                  const target = txToDelete;
+                  if (!target) return;
+                  if (!await submit(() => deleteTransaction(target.id))) return;
+                  setTxToDelete(null);
+                }}
+              >
+                <Text style={styles.saveBtnText}>حذف واسترجاع</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Modal 4: Accounting-Safe Transaction Edit */}
+      <Modal
+        visible={Boolean(editingTx)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setEditingTx(null)}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={[styles.modalBackdrop, { backgroundColor: theme.overlay }]}
+        >
+          <View
+            style={[
+              styles.modalCard,
+              { backgroundColor: theme.card, borderColor: theme.border },
+            ]}
+          >
+            <ScrollView showsVerticalScrollIndicator={false}>
+              <FinancialSaveNotice error={submissionError} />
+              <Text accessibilityRole="header" style={[styles.modalTitle, { color: theme.text }]}>
+                تعديل الحركة المالية
+              </Text>
+
+              {editingTx && (editingTx.type === 'transfer' || editingTx.type === 'cheque_liquidation') && (
+                <View style={{ backgroundColor: theme.cardAlt, borderColor: theme.border, borderWidth: 1, borderRadius: 10, padding: 10, marginBottom: 10 }}>
+                  <Text style={{ color: theme.textSecondary, fontSize: 11, textAlign: 'right' }}>
+                    القيمة والحسابات مقيدة تلقائياً لحركات التحويل وتسييل الصكوك حفاظاً على سلامة الأرصدة والعمولات. يمكنك تعديل الوصف والملاحظات والإيصالات بأمان.
+                  </Text>
+                </View>
+              )}
+
+              <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
+                البيان / الوصف
+              </Text>
+              <TextInput
+                accessibilityLabel="وصف الحركة المعدل"
+                ref={fieldRef('editTxTitle')}
+                editable={!saving}
+                style={[
+                  styles.input,
+                  { backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.text },
+                  styles.touchTarget,
+                ]}
+                value={editTxTitle}
+                onChangeText={setEditTxTitle}
+              />
+
+              {editingTx && (editingTx.type === 'expense' || editingTx.type === 'income') && (
+                <>
+                  <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
+                    المبلغ ({editingTx.currency})
+                  </Text>
+                  <TextInput
+                    accessibilityLabel="مبلغ الحركة المعدل"
+                    ref={fieldRef('editTxAmount')}
+                    editable={!saving}
+                    keyboardType="decimal-pad"
+                    style={[
+                      styles.input,
+                      { backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.text },
+                      styles.touchTarget,
+                    ]}
+                    value={editTxAmount}
+                    onChangeText={setEditTxAmount}
+                  />
+
+                  <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
+                    التصنيف
+                  </Text>
+                  <CalmDropdown
+                    label="التصنيف"
+                    value={editTxCategory}
+                    options={editingTx.type === 'income'
+                      ? incomeCategoryOptions
+                      : allBudgetCategories.map((c) => ({ value: c, label: c, icon: 'pricetag-outline' }))}
+                    onSelect={setEditTxCategory}
+                  />
+
+                  <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
+                    الحساب / الخزينة ({editingTx.currency})
+                  </Text>
+                  <CalmDropdown
+                    label="الحساب"
+                    value={editTxAccountId}
+                    options={accountDropdownOptions.filter((opt) => {
+                      const acc = accountMap.get(opt.value);
+                      return acc?.currency === editingTx.currency;
+                    })}
+                    onSelect={setEditTxAccountId}
+                  />
+                </>
+              )}
+
+              {editingTx && editingTx.type !== 'cheque_liquidation' && (
+                <>
+                  <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
+                    طريقة الدفع
+                  </Text>
+                  <CalmDropdown
+                    label="طريقة الدفع"
+                    value={editTxPaymentMethod}
+                    options={[
+                      { value: 'cash', label: 'نقدي كاش', icon: 'cash-outline' },
+                      { value: 'transfer', label: 'تحويل مصرفي', icon: 'swap-horizontal-outline' },
+                      { value: 'cheque', label: 'صك مصرفي', icon: 'document-text-outline' },
+                      { value: 'card', label: 'بطاقة', icon: 'card-outline' },
+                    ]}
+                    onSelect={(v) => setEditTxPaymentMethod(v as PaymentMethodType)}
+                  />
+                </>
+              )}
+
+              <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
+                ملاحظات إضافية
+              </Text>
+              <TextInput
+                accessibilityLabel="ملاحظات الحركة المعدلة"
+                editable={!saving}
+                style={[
+                  styles.input,
+                  { backgroundColor: theme.inputBg, borderColor: theme.border, color: theme.text },
+                  styles.touchTarget,
+                ]}
+                value={editTxNotes}
+                onChangeText={setEditTxNotes}
+                placeholder="اختياري..."
+                placeholderTextColor={theme.textMuted}
+              />
+
+              <ReceiptAttachmentField
+                label="مرفقات الإيصال / المستند (اختياري):"
+                images={editTxReceipts}
+                onChange={setEditTxReceipts}
+                accentColor={theme.primary}
+              />
+
+              <View style={styles.modalActions}>
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  accessibilityLabel="إلغاء تعديل الحركة"
+                  accessibilityState={{ disabled: saving }}
+                  disabled={saving}
+                  style={[styles.cancelBtn, { backgroundColor: theme.cardAlt, borderColor: theme.border }, styles.touchTarget]}
+                  onPress={() => setEditingTx(null)}
+                >
+                  <Text style={[styles.cancelBtnText, { color: theme.textSecondary }]}>إلغاء</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  accessibilityLabel="حفظ تعديل الحركة"
+                  accessibilityState={{ disabled: saving }}
+                  disabled={saving}
+                  style={[styles.saveBtn, { backgroundColor: theme.primary }, styles.touchTarget]}
+                  onPress={handleSaveEditTx}
+                >
+                  <Text style={styles.saveBtnText}>حفظ التعديل</Text>
+                </TouchableOpacity>
+              </View>
+            </ScrollView>
+          </View>
+        </KeyboardAvoidingView>
       </Modal>
     </ScrollView>
   );
 };
 
 const styles = StyleSheet.create({
+  touchTarget: { minHeight: 48, minWidth: 48 },
   container: {
     flex: 1,
   },
@@ -1194,6 +1767,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 8,
     marginTop: 8,
+    minHeight: 48,
   },
   submitQuickBtnText: {
     color: '#FFFFFF',
@@ -1215,6 +1789,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 6,
     borderWidth: 1,
+    minHeight: 48,
+    minWidth: 48,
   },
   secondaryActionBtnText: {
     fontWeight: '600',
@@ -1230,6 +1806,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 6,
     borderWidth: 1,
+    minHeight: 48,
+    minWidth: 48,
   },
   exportBtnText: {
     fontWeight: 'bold',
@@ -1273,6 +1851,8 @@ const styles = StyleSheet.create({
     gap: 6,
     paddingVertical: 9,
     borderRadius: 8,
+    minHeight: 48,
+    minWidth: 48,
   },
   subTabText: {
     fontSize: 12,
@@ -1363,10 +1943,13 @@ const styles = StyleSheet.create({
   deleteSmallBtn: {
     flexDirection: 'row-reverse',
     alignItems: 'center',
+    justifyContent: 'center',
     gap: 4,
     paddingHorizontal: 8,
     paddingVertical: 4,
     borderRadius: 6,
+    minHeight: 48,
+    minWidth: 48,
   },
   budgetIntro: {
     fontSize: 12,
@@ -1402,11 +1985,14 @@ const styles = StyleSheet.create({
   editBudgetBtn: {
     flexDirection: 'row-reverse',
     alignItems: 'center',
+    justifyContent: 'center',
     gap: 4,
     paddingHorizontal: 9,
     paddingVertical: 4,
     borderRadius: 7,
     borderWidth: 1,
+    minHeight: 48,
+    minWidth: 48,
   },
   editBudgetText: {
     fontSize: 11,
@@ -1442,6 +2028,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     maxWidth: 500,
     width: '100%',
+    maxHeight: '90%',
     alignSelf: 'center',
   },
   modalTitle: {
@@ -1481,6 +2068,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     borderRadius: 10,
     borderWidth: 1,
+    minHeight: 48,
+    minWidth: 48,
+    justifyContent: 'center',
+    alignItems: 'center',
   },
   cancelBtnText: {
     fontSize: 13,
@@ -1490,6 +2081,10 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     paddingHorizontal: 18,
     borderRadius: 10,
+    minHeight: 48,
+    minWidth: 48,
+    justifyContent: 'center',
+    alignItems: 'center',
   },
   saveBtnText: {
     color: '#FFFFFF',
