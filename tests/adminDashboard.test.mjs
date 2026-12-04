@@ -223,6 +223,20 @@ test('2. verifyAdminRoleOnServer checks role against server RPC', async () => {
 
   const isGuestAdmin = await verifyAdminRoleOnServer(mockConfig, mockGuest, clientAdmin);
   assert.equal(isGuestAdmin, false);
+
+  const clientAal1 = {
+    rpc: clientAdmin.rpc,
+    auth: {
+      mfa: {
+        getAuthenticatorAssuranceLevel: async () => ({
+          data: { currentLevel: 'aal1', nextLevel: 'aal2' },
+          error: null,
+        }),
+      },
+    },
+  };
+  assert.equal(await verifyAdminRoleOnServer(mockConfig, mockOwner, clientAal1), false,
+    'Admin access must fail closed when MFA assurance level is aal1');
 });
 
 test('3. fetchAdminSystemMetrics returns real server data and throws on failure without fake mocks', async () => {

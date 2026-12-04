@@ -77,11 +77,14 @@ const {
   isSafeStoredReceiptValue,
   persistReceiptsToPrivateStorage,
   resolveReceiptSignedUrl,
+  collectVaultReceiptRefs,
+  deletePrivateReceiptsFromStorage,
   clearReceiptUrlCache,
 } = await import('../src/services/receiptStorage.ts');
 const {
   verifyPasswordRecoveryOtp,
   changeAccountPassword,
+  loginWithEmail,
   listAccountMfaFactors,
   enrollAccountTotpMfa,
   verifyAccountTotpMfa,
@@ -172,11 +175,13 @@ test('receiptStorage enforces owner path isolation, JPEG header validation, and 
   assert.equal(extractReceiptObjectPath(`${MALI_RECEIPT_SCHEME}${userB.id}/receipts/1.jpg`, userA.id), null);
   assert.equal(extractReceiptObjectPath(`${MALI_RECEIPT_SCHEME}${userA.id}/../${userB.id}/1.jpg`, userA.id), null);
   assert.equal(isSafeStoredReceiptValue('data:image/svg+xml;base64,PHN2Zz4='), false);
+  assert.equal(isSafeStoredReceiptValue('data:image/png;base64,synthetic'), false);
   assert.equal(isSafeStoredReceiptValue('https://evil.example/a.jpg'), false);
 
   const validJpegBase64 = btoa(String.fromCharCode(0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9));
   let signedUrlCalls = 0;
   let uploadedPaths = [];
+  let removedPaths = [];
   const fakeClient = {
     storage: {
       from() {
@@ -186,6 +191,7 @@ test('receiptStorage enforces owner path isolation, JPEG header validation, and 
             signedUrlCalls += 1;
             return { data: { signedUrl: `https://signed.example/${path}?token=${signedUrlCalls}` }, error: null };
           },
+          async remove(paths) { removedPaths.push(...paths); return { data: paths, error: null }; },
         };
       },
     },
@@ -214,6 +220,22 @@ test('receiptStorage enforces owner path isolation, JPEG header validation, and 
   const url3 = await resolveReceiptSignedUrl(persisted.images[0], userA, {}, fakeClient);
   assert.notEqual(url3, url1);
   assert.equal(signedUrlCalls, 2);
+
+  const refs = collectVaultReceiptRefs({
+    transactions: [{ receiptImages: [persisted.images[0], 'https://ignored.invalid'] }],
+    debts: [{ receiptImages: [`${MALI_RECEIPT_SCHEME}${userA.id}/receipts/2.jpg`], installments: [{ receiptImages: [`${MALI_RECEIPT_SCHEME}${userA.id}/receipts/3.jpg`] }] }],
+  });
+  assert.equal(refs.length, 3);
+
+  const delRes = await deletePrivateReceiptsFromStorage(
+    [persisted.images[0], `${MALI_RECEIPT_SCHEME}${userB.id}/receipts/other.jpg`],
+    userA,
+    {},
+    fakeClient
+  );
+  assert.equal(delRes.ok, true);
+  assert.equal(delRes.deletedCount, 1);
+  assert.deepEqual(removedPaths, [persisted.images[0].slice(MALI_RECEIPT_SCHEME.length)]);
 });
 
 test('SQL migration 20261202000000 bounds security events to 50 rows and hardens receipt path validation', async () => {
@@ -247,7 +269,17 @@ test('SQL migration 20261202000000 bounds security events to 50 rows and hardens
     await db.exec('BEGIN');
     await db.exec('SET LOCAL ROLE authenticated');
     await db.query("SELECT set_config('request.jwt.claim.sub', $1, true)", [userA]);
+    await db.query("SELECT set_config('request.jwt.claim.aal', 'aal1', true)");
 
+    // aal1 admin must be blocked from security events, metrics, and user directory
+    await db.exec('SAVEPOINT aal1_blocked');
+    await assert.rejects(
+      () => db.query('SELECT public.mali_admin_get_security_events()'),
+      (err) => err && err.code === '42501'
+    );
+    await db.exec('ROLLBACK TO SAVEPOINT aal1_blocked');
+
+    await db.query("SELECT set_config('request.jwt.claim.aal', 'aal2', true)");
     const eventsRes = await db.query('SELECT public.mali_admin_get_security_events() AS events');
     const events = eventsRes.rows[0].events;
     assert.equal(Array.isArray(events), true);
@@ -338,7 +370,40 @@ test('authService password recovery OTP and change password enforce strength and
   const verifyBtn = tree.root.findByProps({ accessibilityLabel: 'تأكيد الرمز وتحديث الرقم السري' });
   await act(async () => { await verifyBtn.props.onPress(); });
   assert.equal(authedUser?.email, 'u@x.com');
+  const recoverySessionSummary = JSON.parse(memoryStore.get('mali_auth_session_v2') || '{}');
+  assert.equal(recoverySessionSummary.id, 'u1');
+  assert.equal('email' in recoverySessionSummary, false);
+  assert.equal('phone' in recoverySessionSummary, false);
+  assert.equal('name' in recoverySessionSummary, false);
   await act(async () => { tree.unmount(); });
+});
+
+test('cloud email login never writes plaintext PII into AsyncStorage', async () => {
+  memoryStore.clear();
+  const cloudUser = { id: 'cloud-user-99', email: 'secret.pii@example.invalid', phone: '+218910000000', user_metadata: { full_name: 'Private Name' }, app_metadata: { provider: 'email' }, created_at: '2026-10-12T00:00:00Z' };
+  const uniqueCfg = { ...INITIAL_MALI_STATE.supabaseConfig, url: 'https://pii-check.example.invalid' };
+  globalThis.maliTestCreateClient = () => ({
+    auth: {
+      signInWithPassword: async () => ({
+        data: { user: cloudUser, session: { access_token: 'tok', refresh_token: 'ref', user: cloudUser } },
+        error: null,
+      }),
+    },
+  });
+  const res = await loginWithEmail('secret.pii@example.invalid', 'StrongPassword!99', uniqueCfg);
+  assert.equal(res.success, true);
+  const summary = JSON.parse(memoryStore.get('mali_auth_session_v2') || '{}');
+  assert.equal(summary.id, 'cloud-user-99');
+  assert.equal('email' in summary, false);
+  assert.equal('phone' in summary, false);
+  assert.equal('name' in summary, false);
+  for (const [k, v] of memoryStore.entries()) {
+    if (!k.startsWith('mali_auth_secure_v1.')) {
+      assert.equal(String(v).includes('secret.pii@example.invalid'), false);
+      assert.equal(String(v).includes('+218910000000'), false);
+      assert.equal(String(v).includes('Private Name'), false);
+    }
+  }
 });
 
 test('AdminDashboardScreen honors dark theme and forbids Alert.alert', async () => {
@@ -777,4 +842,48 @@ test('src codebase retains zero react-hooks/exhaustive-deps suppressions', async
       `Found forbidden react-hooks/exhaustive-deps suppression in ${file.pathname}`
     );
   }
+});
+
+test('withMaliFinancialStorage plugin enables R8, shrinks resources, and configures fail-closed release signing', async () => {
+  const { default: withMaliPlugin } = await import('../plugins/withMaliFinancialStorage.js');
+  const configured = withMaliPlugin({ name: 'Mali', slug: 'mali' });
+
+  const gradleMod = await configured.mods.android.gradleProperties({
+    modRequest: {},
+    modResults: [{ type: 'property', key: 'android.enableMinifyInReleaseBuilds', value: 'false' }],
+  });
+  const propMap = new Map(gradleMod.modResults.map((row) => [row.key, row.value]));
+  assert.equal(propMap.get('AsyncStorage_db_size_in_MB'), '256');
+  assert.equal(propMap.get('EX_DEV_CLIENT_NETWORK_INSPECTOR'), 'false');
+  assert.equal(propMap.get('android.enableMinifyInReleaseBuilds'), 'true');
+  assert.equal(propMap.get('android.enableShrinkResourcesInReleaseBuilds'), 'true');
+
+  const sampleBuildGradle = [
+    'android {',
+    '    signingConfigs {',
+    '        debug {',
+    "            storeFile file('debug.keystore')",
+    '        }',
+    '    }',
+    '    buildTypes {',
+    '        debug {',
+    '            signingConfig signingConfigs.debug',
+    '        }',
+    '        release {',
+    '            signingConfig signingConfigs.debug',
+    '            minifyEnabled enableMinifyInReleaseBuilds',
+    '        }',
+    '    }',
+    '}',
+  ].join('\n');
+
+  const appGradleMod = await configured.mods.android.appBuildGradle({
+    modRequest: {},
+    modResults: { language: 'groovy', contents: sampleBuildGradle },
+  });
+  const out = appGradleMod.modResults.contents;
+  assert.ok(out.includes('// MALI_RELEASE_SIGNING_CONFIGURED'));
+  assert.ok(out.includes("rootProject.file('../release-signing/keystore.properties')"));
+  assert.ok(out.includes('signingConfig hasReleaseSigning ? signingConfigs.release : signingConfigs.debug'));
+  assert.match(out, /buildTypes\s*\{\s*debug\s*\{\s*signingConfig signingConfigs\.debug\s*\}/);
 });

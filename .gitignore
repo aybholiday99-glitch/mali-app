@@ -15,6 +15,9 @@ web-build/
 *.key
 *.p12
 *.jks
+*.keystore
+keystore.properties
+release-signing/
 *.mobileprovision
 
 # Supabase CLI temp files

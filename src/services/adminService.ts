@@ -77,8 +77,15 @@ export async function verifyAdminRoleOnServer(
     const { data, error } = await client.rpc('mali_check_admin_role', {});
     // A verified admin role for a different Supabase session must never grant
     // this profile access (A -> B -> A races and stale native credentials).
-    if (error || data?.user_id !== user.id) return false;
-    return data.is_admin === true;
+    if (error || data?.user_id !== user.id || data?.is_admin !== true) return false;
+    if (typeof data?.mfa_verified === 'boolean' && !data.mfa_verified) return false;
+    if (client?.auth?.mfa?.getAuthenticatorAssuranceLevel) {
+      const mfa = await client.auth.mfa.getAuthenticatorAssuranceLevel().catch(() => null);
+      if (mfa && !mfa.error && mfa.data?.currentLevel && mfa.data.currentLevel !== 'aal2') {
+        return false;
+      }
+    }
+    return true;
   } catch {
     return false;
   }
@@ -255,14 +262,21 @@ export async function fetchAdminSystemMetrics(
 export async function fetchAdminUserList(
   config: SupabaseConfig,
   user: AuthUser,
-  clientOverride?: any
+  clientOverride?: any,
+  pagination?: { limit?: number; offset?: number }
 ): Promise<AdminUserRecord[]> {
   if (!user || user.isLocalOnly) {
     throw new Error('غير مصرح لك بالوصول إلى قائمة مستخدمي النظام.');
   }
 
   const client = await authorizedAdminClient(config, user, clientOverride);
-  const { data, error } = await client.rpc('mali_admin_get_users', {});
+  const rpcArgs = pagination
+    ? {
+        p_limit: Math.min(200, Math.max(1, Math.trunc(pagination.limit ?? 100))),
+        p_offset: Math.max(0, Math.trunc(pagination.offset ?? 0)),
+      }
+    : {};
+  const { data, error } = await client.rpc('mali_admin_get_users', rpcArgs);
 
   if (error) {
     if (error.code === '42501' || error.message?.includes('غير مصرح')) {
@@ -311,13 +325,16 @@ export async function fetchAdminSecurityEvents(
 /**
  * Inspects MFA authentication assurance level for admin account security.
  */
-export async function checkAdminMfaAssuranceLevel(clientOverride?: any): Promise<{
+export async function checkAdminMfaAssuranceLevel(
+  clientOverride?: any,
+  config?: SupabaseConfig
+): Promise<{
   supported: boolean;
   currentLevel: 'aal1' | 'aal2' | 'unknown';
   nextLevel: 'aal1' | 'aal2' | 'unknown';
 }> {
   try {
-    const client = await getClient({ url: '', anonKey: '', workspaceKey: '', autoSync: false }, clientOverride);
+    const client = await getClient(config || { url: '', anonKey: '', workspaceKey: '', autoSync: false }, clientOverride);
     if (client?.auth?.mfa?.getAuthenticatorAssuranceLevel) {
       const { data, error } = await client.auth.mfa.getAuthenticatorAssuranceLevel();
       if (!error && data) {

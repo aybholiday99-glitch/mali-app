@@ -118,8 +118,13 @@ export const LegacyVaultMigrationModal: React.FC<LegacyVaultMigrationModalProps>
 
               <View style={styles.checksumRow}>
                 <Ionicons name="shield-checkmark" size={16} color={theme.primary} />
-                <Text style={[styles.checksumText, { color: theme.textSecondary }]}>
-                  بصمة التحقق والهاش: {summary.sha256Checksum}
+                <Text
+                  style={[styles.checksumText, { color: theme.textSecondary }]}
+                  selectable
+                  numberOfLines={2}
+                  ellipsizeMode="middle"
+                >
+                  بصمة SHA-256: {summary.sha256Checksum}
                 </Text>
               </View>
             </View>
@@ -296,6 +301,8 @@ const styles = StyleSheet.create({
   checksumText: {
     fontSize: 11,
     fontFamily: 'monospace',
+    flexShrink: 1,
+    textAlign: 'center',
   },
   progressContainer: {
     borderRadius: 12,

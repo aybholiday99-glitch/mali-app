@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { installNativeTestLoader } from './nativeModuleTestLoader.mjs';
 
 globalThis.maliTestPlatform = { OS: 'android' };
@@ -42,13 +43,16 @@ const { emptyFinancialState } = await import('../src/services/sessionScope.ts');
 const { INITIAL_MALI_STATE } = await import('../src/data/initialData.ts');
 const { financialStorage } = await import('../src/services/financialStorage.ts');
 
-test('computeVaultChecksum returns deterministic hex hash', () => {
+test('computeVaultChecksum returns real deterministic SHA-256 hex digest', () => {
   const base = emptyFinancialState(INITIAL_MALI_STATE);
   const hash1 = computeVaultChecksum(base);
   const hash2 = computeVaultChecksum(base);
   assert.equal(typeof hash1, 'string');
-  assert.equal(hash1.length, 8);
+  assert.match(hash1, /^[0-9a-f]{64}$/);
   assert.equal(hash1, hash2);
+
+  const emptyCanonical = JSON.stringify({ acc: [], tx: [], debts: [], deals: [] });
+  assert.equal(hash1, createHash('sha256').update(emptyCanonical).digest('hex'));
 
   const modified = {
     ...base,
@@ -58,6 +62,7 @@ test('computeVaultChecksum returns deterministic hex hash', () => {
   };
   const hash3 = computeVaultChecksum(modified);
   assert.notEqual(hash1, hash3);
+  assert.match(hash3, /^[0-9a-f]{64}$/);
 });
 
 test('inspectLegacyVault returns null when no key exists or user is guest', async () => {

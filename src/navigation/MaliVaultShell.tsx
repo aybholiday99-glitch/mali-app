@@ -119,7 +119,7 @@ export const MaliVaultShell: React.FC<{children:React.ReactNode}> = ({children})
         .catch(() => { if (current) setAdminAuthorizedKey(null); });
     }
     return () => { current = false; };
-  }, [adminScope, currentUser, state.supabaseConfig]);
+  }, [adminScope, currentUser, state.supabaseConfig, mfaStatus?.currentLevel]);
 
   if (!currentUser) return null;
 

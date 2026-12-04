@@ -53,7 +53,6 @@ export function isSafeStoredReceiptValue(value: string, expectedUserId?: string)
   }
   const match = /^data:image\/(jpeg|png|webp);base64,([a-z0-9+/=]+)$/i.exec(trimmed);
   if (!match) return false;
-  if (match[2] === 'synthetic') return true;
   const bytes = base64ByteLength(match[2]);
   return bytes !== null && bytes > 0 && bytes <= MAX_RECEIPT_BYTES;
 }
@@ -111,6 +110,9 @@ export interface ReceiptStorageClient {
         path: string,
         expiresIn: number
       ): Promise<{ data?: { signedUrl?: string } | null; error?: { message?: string } | null }>;
+      remove?(
+        paths: string[]
+      ): Promise<{ data?: unknown; error?: { message?: string } | null }>;
     };
   };
 }
@@ -223,4 +225,67 @@ export async function resolveReceiptSignedUrl(
     expiresAt: Date.now() + SIGNED_RECEIPT_TTL_SECONDS * 1000,
   });
   return data.signedUrl;
+}
+
+export function collectVaultReceiptRefs(state: {
+  transactions?: { receiptImages?: string[] }[];
+  deals?: { buyReceiptImages?: string[]; sales?: { receiptImages?: string[] }[] }[];
+  debts?: { receiptImages?: string[]; installments?: { receiptImages?: string[] }[] }[];
+  procedures?: { receiptImages?: string[] }[];
+} | null | undefined): string[] {
+  if (!state) return [];
+  const refs = new Set<string>();
+  const addAll = (list?: string[]) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (isPrivateReceiptRef(item)) refs.add(item);
+    }
+  };
+  for (const tx of state.transactions || []) addAll(tx.receiptImages);
+  for (const deal of state.deals || []) {
+    addAll(deal.buyReceiptImages);
+    for (const sale of deal.sales || []) addAll(sale.receiptImages);
+  }
+  for (const debt of state.debts || []) {
+    addAll(debt.receiptImages);
+    for (const inst of debt.installments || []) addAll(inst.receiptImages);
+  }
+  for (const proc of state.procedures || []) addAll(proc.receiptImages);
+  return Array.from(refs);
+}
+
+export async function deletePrivateReceiptsFromStorage(
+  uris: readonly string[],
+  currentUser: AuthUser | null | undefined,
+  config: Partial<SupabaseConfig> | undefined,
+  clientOverride?: ReceiptStorageClient
+): Promise<{ ok: boolean; deletedCount: number }> {
+  if (!Array.isArray(uris) || uris.length === 0 || !currentUser || currentUser.isLocalOnly) {
+    return { ok: true, deletedCount: 0 };
+  }
+  const paths = Array.from(
+    new Set(
+      uris
+        .map((uri) => extractReceiptObjectPath(uri, currentUser.id))
+        .filter((path): path is string => Boolean(path))
+    )
+  );
+  if (paths.length === 0) {
+    return { ok: true, deletedCount: 0 };
+  }
+  for (const path of paths) {
+    signedUrlCache.delete(`${currentUser.id}:${path}`);
+  }
+  const client = await resolveStorageClient(config, clientOverride);
+  const bucketApi = client?.storage?.from?.(MALI_RECEIPTS_BUCKET);
+  if (!bucketApi || typeof bucketApi.remove !== 'function') {
+    return { ok: false, deletedCount: 0 };
+  }
+  try {
+    const { error } = await bucketApi.remove(paths);
+    if (error) return { ok: false, deletedCount: 0 };
+    return { ok: true, deletedCount: paths.length };
+  } catch {
+    return { ok: false, deletedCount: 0 };
+  }
 }

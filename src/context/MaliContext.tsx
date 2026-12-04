@@ -29,7 +29,7 @@ import {
   type MigrationStepStatus,
 } from '../services/legacyVaultMigrationService';
 import { getEmergencyMaintenanceState, subscribeEmergencyMaintenance } from '../services/adminService';
-import { clearReceiptUrlCache } from '../services/receiptStorage';
+import { clearReceiptUrlCache, collectVaultReceiptRefs, deletePrivateReceiptsFromStorage } from '../services/receiptStorage';
 import { appendFinancialAudit, financialOperationId } from '../services/financialAudit';
 import type { FinancialAuditMetadata } from '../types/financialAudit';
 import { financialDate } from '../services/financialDate';
@@ -394,6 +394,18 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
   const foreground = useRef(true);
   const syncWorker = useRef<ReturnType<typeof createDurableSyncWorker<MaliState>> | null>(null);
   const conflictRequest = useRef<AbortController | null>(null);
+  const pendingOrphanedReceipts = useRef<Set<string>>(new Set());
+  const flushOrphanedReceipts = (committedState: MaliState, owner: AuthUser | null) => {
+    if (!owner || owner.isLocalOnly || pendingOrphanedReceipts.current.size === 0) return;
+    const stillReferenced = new Set([
+      ...collectVaultReceiptRefs(committedState),
+      ...collectVaultReceiptRefs(stateRef.current),
+    ]);
+    const removable = Array.from(pendingOrphanedReceipts.current).filter((uri) => !stillReferenced.has(uri));
+    if (removable.length === 0) return;
+    for (const uri of removable) pendingOrphanedReceipts.current.delete(uri);
+    void deletePrivateReceiptsFromStorage(removable, owner, committedState.supabaseConfig).catch(() => {});
+  };
   const applyState = (next: MaliState) => { durableStateRef.current = next; stateRef.current = next; setState(next); };
   const sessionActionsRef = useRef<{ loginUser: (user: AuthUser) => void; invalidateLocalSession: () => void }>({
     loginUser: () => {},
@@ -453,10 +465,14 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
           replacement.verified = next;
         } else if (stateRef.current === before) applyState(next);
       }),
-      send: (payload, signal) => syncQueue.current.run(async () => {
+      send: async (payload, signal) => syncQueue.current.run(async () => {
         if (!scope.current.isCurrent(token) || syncWorker.current !== worker || signal.aborted) return { ok: false, success: false, failureKind: 'session', message: 'تغيرت جلسة المستخدم.' };
         if (syncConfigIdentity(payload.supabaseConfig) !== syncConfigIdentity(stateRef.current.supabaseConfig)) return { ok: false, success: false, failureKind: 'configuration', message: 'تغير مشروع المزامنة. تم إلغاء طلب الرفع السابق.' };
-        return pushStateToSupabase(payload, payload.supabaseConfig, user, { signal });
+        const res = await pushStateToSupabase(payload, payload.supabaseConfig, user, { signal });
+        if (res.ok && res.success && scope.current.isCurrent(token)) {
+          flushOrphanedReceipts(payload, user);
+        }
+        return res;
       }),
       onStatus: status => {
         if (!scope.current.isCurrent(token) || syncWorker.current !== worker) return;
@@ -535,6 +551,7 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
       }
       localRevision.current = revision;
       applyState(confirmed.state);
+      flushOrphanedReceipts(confirmed.state, user);
       setMutationStatus({ phase: 'idle' });
       setLastSyncMessage('تم اعتماد العملية وحفظها على الخادم المركزي.');
       return true;
@@ -600,6 +617,13 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
       const user = userRef.current, revision = localRevision.current + 1;
       if (!Number.isSafeInteger(revision)) return false;
       const next: MaliState = JSON.parse(JSON.stringify({ ...touchState(mutation), localRevision: revision, pendingCloudSync: !!user && !user.isLocalOnly }));
+      const nextRefs = new Set(collectVaultReceiptRefs(next));
+      for (const prevUri of collectVaultReceiptRefs(prev)) {
+        if (!nextRefs.has(prevUri)) pendingOrphanedReceipts.current.add(prevUri);
+      }
+      for (const keepUri of nextRefs) {
+        pendingOrphanedReceipts.current.delete(keepUri);
+      }
       pendingMutation.current = { token, user, requestKey, next, revision, configId: syncConfigIdentity(next.supabaseConfig) };
       return commitPendingMutation();
     });
@@ -1535,6 +1559,7 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
 
   function loginUser(user: AuthUser) {
     clearReceiptUrlCache();
+    pendingOrphanedReceipts.current.clear();
     // Never let a new owner inherit the previous customer's in-memory vault.
     if (CENTRAL_SERVER_ONLY) centralSession.current.clear();
     if (CENTRAL_SERVER_ONLY && user.isLocalOnly) {
@@ -1742,6 +1767,7 @@ export const MaliProvider: React.FC<{ children: React.ReactNode; syncScheduler?:
 
   function invalidateLocalSession() {
     clearReceiptUrlCache();
+    pendingOrphanedReceipts.current.clear();
     setLegacyVaultPendingMigration(null);
     setIsMigratingLegacy(false);
     setMigrationStepStatus(null);

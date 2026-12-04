@@ -1,4 +1,5 @@
 import type { AuthUser, MaliState, SupabaseConfig } from '../types/mali.ts';
+import { sha256Hex } from '../utils/sha256.ts';
 import { financialStorage, financialStorageBackend } from './financialStorage.ts';
 import { validateAndSanitizeBackupPayload } from './financialEngine.ts';
 import { pullStateFromSupabase, pushStateToSupabase } from './supabaseSync.ts';
@@ -39,7 +40,7 @@ export function getLegacyReceiptKeyForUser(userId: string): string {
 }
 
 /**
- * Computes a deterministic hash representation for checksum validation
+ * Computes a deterministic cryptographic SHA-256 checksum for migration validation
  */
 export function computeVaultChecksum(payload: MaliState): string {
   const content = JSON.stringify({
@@ -48,13 +49,7 @@ export function computeVaultChecksum(payload: MaliState): string {
     debts: (payload.debts || []).map(d => [d.id, d.totalAmount, d.remainingAmount]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
     deals: (payload.deals || []).map(dl => [dl.id, dl.totalUsdBought, dl.totalLydCost]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
   });
-  let hash = 0;
-  for (let i = 0; i < content.length; i++) {
-    const char = content.charCodeAt(i);
-    hash = (hash << 5) - hash + char;
-    hash |= 0;
-  }
-  return Math.abs(hash).toString(16).padStart(8, '0');
+  return sha256Hex(content);
 }
 
 /**

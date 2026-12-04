@@ -50,11 +50,12 @@ export async function disposableDatabase() {
   return db;
 }
 
-export async function asUser(db, userId, action, isolateRls = false) {
+export async function asUser(db, userId, action, isolateRls = false, jwtAal = null) {
   await db.exec('BEGIN');
   try {
     await db.exec('SET LOCAL ROLE authenticated');
     await db.query("select set_config('request.jwt.claim.sub',$1,true)", [userId]);
+    await db.query("select set_config('request.jwt.claim.aal',$1,true)", [jwtAal || '']);
     // Unit-isolate the RLS matrix from the independent atomic-write guard.
     // The guard is exercised separately through the exact public RPC below.
     if (isolateRls) await db.query("select set_config('mali.atomic_sync_user',$1,true)", [userId]);

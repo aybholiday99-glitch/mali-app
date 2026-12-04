@@ -78,7 +78,7 @@ export const AdminDashboardScreen: React.FC<AdminDashboardScreenProps> = ({
         }),
         fetchAdminUserList(state.supabaseConfig, currentUser).catch(() => []),
         fetchAdminSecurityEvents(state.supabaseConfig, currentUser).catch(() => []),
-        checkAdminMfaAssuranceLevel().catch(() => ({ supported: false, currentLevel: 'aal1', nextLevel: 'aal1' })),
+        checkAdminMfaAssuranceLevel(undefined, state.supabaseConfig).catch(() => ({ supported: false, currentLevel: 'aal1', nextLevel: 'aal1' })),
       ]);
       setMetrics(m);
       setUsers(u);
@@ -108,7 +108,7 @@ export const AdminDashboardScreen: React.FC<AdminDashboardScreenProps> = ({
           }),
           fetchAdminUserList(state.supabaseConfig, currentUser).catch(() => []),
           fetchAdminSecurityEvents(state.supabaseConfig, currentUser).catch(() => []),
-          checkAdminMfaAssuranceLevel().catch(() => ({ supported: false, currentLevel: 'aal1', nextLevel: 'aal1' })),
+          checkAdminMfaAssuranceLevel(undefined, state.supabaseConfig).catch(() => ({ supported: false, currentLevel: 'aal1', nextLevel: 'aal1' })),
         ]);
         if (!mounted) return;
         setMetrics(m);
@@ -128,8 +128,14 @@ export const AdminDashboardScreen: React.FC<AdminDashboardScreenProps> = ({
     };
   }, [authorizedScope, adminScope, currentUser, state.supabaseConfig]);
 
+  const isMfaAal2Verified = !mfaStatus?.supported || mfaStatus.currentLevel === 'aal2';
+
   const handleToggleMaintenance = async () => {
     if (!currentUser || authorizedScope !== adminScope) return;
+    if (!isMfaAal2Verified) {
+      setStatusMessage('يلزم تفعيل والتحقق من المصادقة الثنائية (MFA AAL2) من نافذة الحساب قبل تغيير وضع الصيانة.');
+      return;
+    }
     const nextVal = !maintenanceSwitch;
     try {
       const res = await setEmergencyMaintenanceMode(
@@ -658,6 +664,10 @@ export const AdminDashboardScreen: React.FC<AdminDashboardScreenProps> = ({
                   style={[styles.saveReasonBtn, { backgroundColor: theme.warning }]}
                   onPress={async () => {
                     if (!currentUser || authorizedScope !== adminScope) return;
+                    if (!isMfaAal2Verified) {
+                      setStatusMessage('يلزم تفعيل والتحقق من المصادقة الثنائية (MFA AAL2) من نافذة الحساب قبل حفظ إعدادات الطوارئ.');
+                      return;
+                    }
                     try {
                       const res = await setEmergencyMaintenanceMode(
                         state.supabaseConfig,

@@ -146,17 +146,14 @@ export async function purgeLegacyInsecureStorage(): Promise<void> {
 }
 
 async function saveLocalSessionSummary(user: AuthUser): Promise<void> {
-  const safeSummary: AuthUser = {
-    id: user.id,
-    name: user.name,
-    email: user.email,
-    phone: user.phone,
-    avatarUrl: user.avatarUrl,
+  // Store only non-PII routing/identity summary in AsyncStorage; omit email, phone, name, and avatarUrl.
+  // Cloud sessions are always re-verified via platform SecureStore + supabase.auth.getUser().
+  const minimalSummary = {
+    id: user.isLocalOnly ? 'local-offline-guest' : user.id,
     provider: user.provider,
     isLocalOnly: Boolean(user.isLocalOnly),
-    createdAt: user.createdAt,
   };
-  await AsyncStorage.setItem(MALI_AUTH_SESSION_KEY, JSON.stringify(safeSummary));
+  await AsyncStorage.setItem(MALI_AUTH_SESSION_KEY, JSON.stringify(minimalSummary));
 }
 
 /**
